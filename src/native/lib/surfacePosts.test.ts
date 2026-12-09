@@ -7,10 +7,13 @@ const mocks = vi.hoisted(() => ({
   getUser: vi.fn(),
   insert: vi.fn(),
   manipulate: vi.fn(),
+  maybeSingle: vi.fn(),
   remove: vi.fn(),
+  select: vi.fn(),
   storageFrom: vi.fn(),
   upload: vi.fn(),
-  uploadRenderedClip: vi.fn(),
+  uploadNativeR2Media: vi.fn(),
+  deleteNativeR2Media: vi.fn(),
 }));
 
 vi.mock("expo-file-system", () => ({
@@ -26,11 +29,6 @@ vi.mock("expo-image-manipulator", () => ({
   SaveFormat: { JPEG: "jpeg" },
 }));
 
-vi.mock("./clipUpload", () => ({
-  MAX_CLIP_UPLOAD_BYTES: 100 * 1024 * 1024,
-  uploadRenderedClip: mocks.uploadRenderedClip,
-}));
-
 vi.mock("./supabase", () => ({
   nativeSupabase: {
     auth: { getUser: mocks.getUser },
@@ -39,7 +37,16 @@ vi.mock("./supabase", () => ({
   },
 }));
 
-import { publishNativeSurfacePost } from "./surfacePosts";
+vi.mock("./r2MediaUpload", () => ({
+  uploadNativeR2Media: mocks.uploadNativeR2Media,
+  deleteNativeR2Media: mocks.deleteNativeR2Media,
+}));
+
+import {
+  ClipPostWriteUncertainError,
+  createNativeClipPost,
+  publishNativeSurfacePost,
+} from "./surfacePosts";
 
 function flickInput() {
   return {
@@ -58,27 +65,12 @@ function flickInput() {
   };
 }
 
-function clipInput(overrides: Record<string, unknown> = {}) {
-  return {
-    authorId: "flicks-user",
-    asset: {
-      uri: "file:///source/clip.mov",
-      type: "video" as const,
-      fileName: "clip.mov",
-      fileSize: 1024,
-      width: 1080,
-      height: 1920,
-      duration: 12_000,
-      mimeType: "video/quicktime",
-      ...overrides,
-    },
-    surface: "clips" as const,
-    text: "",
-    clipUploadJobId: "job-1",
-  };
-}
-
 describe("Flick publishing upload cleanup", () => {
+  const postQuery = {
+    eq: vi.fn(),
+    maybeSingle: mocks.maybeSingle,
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.getUser.mockResolvedValue({ data: { user: { id: "flicks-user" } }, error: null });
@@ -86,15 +78,24 @@ describe("Flick publishing upload cleanup", () => {
     mocks.fileBytes.mockResolvedValue(new Uint8Array([1, 2, 3]));
     mocks.upload.mockResolvedValue({ error: null });
     mocks.remove.mockResolvedValue({ error: null });
-    mocks.uploadRenderedClip.mockResolvedValue({ sizeBytes: 4, cleanup: vi.fn() });
     mocks.getPublicUrl.mockReturnValue({ data: { publicUrl: "https://example.test/photo.jpg" } });
     mocks.insert.mockResolvedValue({ error: null });
+    mocks.uploadNativeR2Media.mockResolvedValue(
+      "https://media.metoyouvibes.com/flicks-user/flick-image/photo.jpg",
+    );
+    mocks.deleteNativeR2Media.mockResolvedValue(undefined);
     mocks.storageFrom.mockReturnValue({
       getPublicUrl: mocks.getPublicUrl,
       remove: mocks.remove,
       upload: mocks.upload,
     });
-    mocks.from.mockReturnValue({ insert: mocks.insert });
+    postQuery.eq.mockReturnValue(postQuery);
+    mocks.select.mockReturnValue(postQuery);
+    mocks.maybeSingle.mockResolvedValue({ data: null, error: null });
+    mocks.from.mockReturnValue({
+      insert: mocks.insert,
+      select: mocks.select,
+    });
   });
 
   it("removes uploaded photo media when creating the post fails", async () => {
@@ -103,14 +104,14 @@ describe("Flick publishing upload cleanup", () => {
 
     await expect(publishNativeSurfacePost(flickInput())).rejects.toBe(postError);
 
-    expect(mocks.upload).toHaveBeenCalledWith(
-      expect.stringMatching(/^flicks-user\/\d+-[a-z0-9]+\.jpg$/),
-      new Uint8Array([1, 2, 3]),
-      { contentType: "image/jpeg", upsert: false },
+    expect(mocks.uploadNativeR2Media).toHaveBeenCalledWith(expect.objectContaining({
+      category: "flick-image",
+      contentType: "image/jpeg",
+      uri: "file:///optimized/photo.jpg",
+    }));
+    expect(mocks.deleteNativeR2Media).toHaveBeenCalledWith(
+      "https://media.metoyouvibes.com/flicks-user/flick-image/photo.jpg",
     );
-    expect(mocks.remove).toHaveBeenCalledWith([
-      expect.stringMatching(/^flicks-user\/\d+-[a-z0-9]+\.jpg$/),
-    ]);
   });
 
   it("uploads the optimized image and creates a Flick post with the existing media contract", async () => {
@@ -121,17 +122,16 @@ describe("Flick publishing upload cleanup", () => {
       [{ resize: { width: 1200 } }],
       { compress: 0.88, format: "jpeg" },
     );
-    expect(mocks.storageFrom).toHaveBeenCalledWith("posts-images");
-    expect(mocks.upload).toHaveBeenCalledWith(
-      expect.stringMatching(/^flicks-user\/\d+-[a-z0-9]+\.jpg$/),
-      new Uint8Array([1, 2, 3]),
-      { contentType: "image/jpeg", upsert: false },
-    );
+    expect(mocks.uploadNativeR2Media).toHaveBeenCalledWith(expect.objectContaining({
+      category: "flick-image",
+      contentType: "image/jpeg",
+      uri: "file:///optimized/photo.jpg",
+    }));
     expect(mocks.insert).toHaveBeenCalledWith(expect.objectContaining({
       author_id: "flicks-user",
       text: "A caption",
-      image_url: "https://example.test/photo.jpg",
-      image_original_url: "https://example.test/photo.jpg",
+      image_url: "https://media.metoyouvibes.com/flicks-user/flick-image/photo.jpg",
+      image_original_url: "https://media.metoyouvibes.com/flicks-user/flick-image/photo.jpg",
       video_url: null,
       audio_url: null,
       media_type: "image",
@@ -141,7 +141,7 @@ describe("Flick publishing upload cleanup", () => {
   });
 
   it("does not attempt remote cleanup when the photo upload itself fails", async () => {
-    mocks.upload.mockResolvedValue({ error: new Error("Upload failed") });
+    mocks.uploadNativeR2Media.mockRejectedValue(new Error("Upload failed"));
 
     await expect(publishNativeSurfacePost(flickInput())).rejects.toThrow("Upload failed");
 
@@ -149,68 +149,45 @@ describe("Flick publishing upload cleanup", () => {
     expect(mocks.insert).not.toHaveBeenCalled();
   });
 
-  it("uploads the selected original Clip and creates the existing video post contract", async () => {
-    await publishNativeSurfacePost(clipInput());
+  it("creates a Clip post with the existing video column contract", async () => {
+    await createNativeClipPost({
+      authorId: "flicks-user",
+      caption: "",
+      videoUrl: "https://media.metoyouvibes.com/user/clip-video/file.mp4",
+    });
 
-    expect(mocks.uploadRenderedClip).toHaveBeenCalledWith(expect.objectContaining({
-      renderedUri: "file:///source/clip.mov",
-      jobId: "job-1",
-      objectPath: "flicks-user/clip-job-1.mov",
-      contentType: "video/quicktime",
-    }));
-    expect(mocks.storageFrom).toHaveBeenCalledWith("posts-videos");
     expect(mocks.insert).toHaveBeenCalledWith(expect.objectContaining({
       author_id: "flicks-user",
       text: null,
       image_url: null,
       image_original_url: null,
-      video_url: "https://example.test/photo.jpg",
+      video_url: "https://media.metoyouvibes.com/user/clip-video/file.mp4",
       audio_url: null,
       media_type: "video",
       highlighted: false,
     }));
   });
 
-  it("rejects a non-video Clip and a video over the 20-second limit", async () => {
-    await expect(publishNativeSurfacePost(clipInput({ type: "image" })))
-      .rejects.toThrow("Choose a video");
-    await expect(publishNativeSurfacePost(clipInput({ duration: 20_001 })))
-      .rejects.toThrow("20 seconds or shorter");
-
-    expect(mocks.uploadRenderedClip).not.toHaveBeenCalled();
+  it("does not create duplicate Clip posts after recovery", async () => {
+    mocks.maybeSingle.mockResolvedValueOnce({
+      data: { id: "existing-post" },
+      error: null,
+    });
+    await createNativeClipPost({
+      authorId: "flicks-user",
+      caption: "Recovered",
+      videoUrl: "https://media.metoyouvibes.com/user/clip-video/file.mp4",
+    });
     expect(mocks.insert).not.toHaveBeenCalled();
   });
 
-  it("rejects a video over the 100 MiB limit before uploading", async () => {
-    await expect(publishNativeSurfacePost(
-      clipInput({ fileSize: 100 * 1024 * 1024 + 1 }),
-    )).rejects.toThrow("100 MiB or smaller");
-
-    expect(mocks.uploadRenderedClip).not.toHaveBeenCalled();
+  it("retains an uncertain post outcome rather than risking deletion of referenced media", async () => {
+    mocks.maybeSingle.mockRejectedValueOnce(new Error("Database unavailable"));
+    await expect(createNativeClipPost({
+      authorId: "flicks-user",
+      caption: "Retry safely",
+      videoUrl: "https://media.metoyouvibes.com/user/clip-video/file.mp4",
+    })).rejects.toBeInstanceOf(ClipPostWriteUncertainError);
     expect(mocks.insert).not.toHaveBeenCalled();
-  });
-
-  it("keeps the selected video and upload identity available for retry", async () => {
-    mocks.uploadRenderedClip
-      .mockRejectedValueOnce(new Error("Upload interrupted"))
-      .mockResolvedValueOnce({ sizeBytes: 4, cleanup: vi.fn() });
-    const input = { ...clipInput(), text: "Retry this Clip" };
-
-    await expect(publishNativeSurfacePost(input)).rejects.toThrow("Upload interrupted");
-    await publishNativeSurfacePost(input);
-
-    expect(mocks.uploadRenderedClip).toHaveBeenCalledTimes(2);
-    expect(mocks.uploadRenderedClip.mock.calls[0][0]).toMatchObject({
-      renderedUri: "file:///source/clip.mov",
-      jobId: "job-1",
-      objectPath: "flicks-user/clip-job-1.mov",
-    });
-    expect(mocks.uploadRenderedClip.mock.calls[1][0]).toMatchObject({
-      renderedUri: "file:///source/clip.mov",
-      jobId: "job-1",
-      objectPath: "flicks-user/clip-job-1.mov",
-    });
-    expect(mocks.insert).toHaveBeenCalledOnce();
-    expect(mocks.insert).toHaveBeenCalledWith(expect.objectContaining({ text: "Retry this Clip" }));
   });
 });

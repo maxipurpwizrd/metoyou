@@ -25,8 +25,11 @@ export const nativeChatConversationQueryKey = (userId: string, recipientId: stri
 export const nativeConversationMessagesQueryKey = (userId: string, conversationId: string) =>
   ["native", "messages", userId, "conversation", conversationId] as const;
 
-export const nativeProfileQueryKey = (viewerId: string, profileKey: string) =>
-  ["native", "profile", viewerId, profileKey] as const;
+export const nativePrivateProfileQueryKey = (userId: string) =>
+  ["native", "private-profile", userId] as const;
+
+export const nativePublicProfileQueryKey = (viewerId: string, username: string) =>
+  ["native", "public-profile", viewerId, username] as const;
 
 export const nativeProfilePostsQueryKey = (viewerId: string, profileId: string) =>
   ["native", "profile", viewerId, profileId, "posts"] as const;
@@ -34,8 +37,8 @@ export const nativeProfilePostsQueryKey = (viewerId: string, profileId: string) 
 export const nativeFollowInfoQueryKey = (viewerId: string, profileId: string) =>
   ["native", "profile", viewerId, profileId, "follow"] as const;
 
-export const nativeProfileConnectionsQueryKey = (profileId: string, tab: string) =>
-  ["native", "profile", profileId, "connections", tab] as const;
+export const nativeProfileConnectionsQueryKey = (viewerId: string, profileId: string, tab: string) =>
+  ["native", "profile", viewerId, profileId, "connections", tab] as const;
 
 export const nativeCallHistoryQueryKey = (userId: string) =>
   ["native", "calls", userId] as const;

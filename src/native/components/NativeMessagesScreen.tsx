@@ -38,8 +38,15 @@ import { blockNativeUser } from "../lib/posts";
 import { nativeConversationActionsQueryKey, nativeMessageThreadsQueryKey } from "../lib/queryKeys";
 import { nativeMessageThreadsCacheKey } from "../lib/nativeAccountStorage";
 import { NATIVE_OFFLINE_MESSAGE } from "../lib/networkStatus";
+import { getNativeErrorMessage, getNativeErrorPresentation, reportNativeError } from "../lib/nativeErrorPresentation";
+import {
+  buildNativeChatRouteMetadata,
+  parseNativeMessageThreadCache,
+  type NativeMessageThread,
+} from "../lib/messageThreadCache";
 import { nativeSupabase } from "../lib/supabase";
 import { NativeConversationRowsSkeleton } from "./NativeScreenSkeletons";
+import NativeErrorNotice from "./NativeErrorNotice";
 import NativeConfirmDialog from "./NativeConfirmDialog";
 import NativeStories from "./NativeStories";
 import NativeGlassSurface, { NATIVE_LIQUID_GLASS_PRESSED } from "./NativeGlassSurface";
@@ -71,23 +78,7 @@ function WizrdSmokeShape() {
   );
 }
 
-function parseCachedThreads(raw: string): MessageThread[] {
-  const parsed: unknown = JSON.parse(raw);
-  if (
-    !Array.isArray(parsed) ||
-    !parsed.every((thread) =>
-      thread &&
-      typeof thread.conversationId === "string" &&
-      typeof thread.otherId === "string" &&
-      typeof thread.otherUsername === "string"
-    )
-  ) {
-    throw new Error("Saved conversations are invalid. Refresh to load them again.");
-  }
-  return parsed as MessageThread[];
-}
-
-function sortThreads(threads: MessageThread[]) {
+function sortThreads<T extends MessageThread>(threads: T[]): T[] {
   return [...threads].sort((left, right) => {
     const leftTime = left.lastTime ? new Date(left.lastTime).getTime() : 0;
     const rightTime = right.lastTime ? new Date(right.lastTime).getTime() : 0;
@@ -146,9 +137,9 @@ export default function NativeMessagesScreen({ folder = "messages" }: { folder?:
   ));
   const refreshing = threadsQuery.isRefetching;
   const error = threadsQuery.isError
-    ? threadsQuery.error.message
+    ? threadsQuery.error
     : actionsQuery.isError
-      ? actionsQuery.error.message
+      ? actionsQuery.error
       : cacheError ?? (status === "offlineDeferred" && !threadsQuery.data ? NATIVE_OFFLINE_MESSAGE : null);
   const isVibesPro = entitlement.status === "vibesPro";
   const [bottomBarVisible, setBottomBarVisible] = useState(true);
@@ -357,14 +348,14 @@ export default function NativeMessagesScreen({ folder = "messages" }: { folder?:
         const cached = await AsyncStorage.getItem(nativeMessageThreadsCacheKey(cacheOwnerId));
         if (!active) return;
         if (cached) {
-          const parsed = sortThreads(parseCachedThreads(cached));
-          if (queryClient.getQueryData<MessageThread[]>(threadsQueryKey) === undefined) {
-            queryClient.setQueryData<MessageThread[]>(threadsQueryKey, parsed, { updatedAt: 0 });
+          const parsed = sortThreads(parseNativeMessageThreadCache(cached));
+          if (queryClient.getQueryData<NativeMessageThread[]>(threadsQueryKey) === undefined) {
+            queryClient.setQueryData<NativeMessageThread[]>(threadsQueryKey, parsed, { updatedAt: 0 });
           }
         }
       } catch (cause) {
         if (active) {
-          setCacheError(cause instanceof Error ? cause.message : "Saved conversations could not be read.");
+          setCacheError(getNativeErrorMessage(cause));
         }
       } finally {
         if (active) setCachedThreadsUserId(cacheOwnerId);
@@ -395,22 +386,29 @@ export default function NativeMessagesScreen({ folder = "messages" }: { folder?:
       queryClient.setQueryData(actionsQueryKey, next);
       setSelectedThread(null);
     } catch (cause) {
-      Alert.alert("Could not update conversation", cause instanceof Error ? cause.message : "Please try again.");
+      const presentation = getNativeErrorPresentation(cause);
+      reportNativeError(cause);
+      Alert.alert(presentation.title, presentation.message);
     } finally {
       setActionBusy(false);
     }
   };
 
-  const openThread = async (thread: MessageThread) => {
+  const openThread = async (thread: NativeMessageThread) => {
     if (userId && unreadIds.includes(thread.conversationId)) {
       try {
         const next = await clearNativeConversationActions(userId, thread.conversationId);
         queryClient.setQueryData(actionsQueryKey, next);
       } catch (cause) {
-        Alert.alert("Could not mark conversation as read", cause instanceof Error ? cause.message : "Please try again.");
+        const presentation = getNativeErrorPresentation(cause);
+        reportNativeError(cause);
+        Alert.alert(presentation.title, presentation.message);
       }
     }
-    router.push({ pathname: "/messages/[recipientId]", params: { recipientId: thread.otherId } });
+    router.push({
+      pathname: "/messages/[recipientId]",
+      params: buildNativeChatRouteMetadata(thread),
+    });
   };
 
   const confirmDeleteThread = () => {
@@ -485,7 +483,7 @@ export default function NativeMessagesScreen({ folder = "messages" }: { folder?:
             <View style={styles.stateCard}>
               {entitlement.status === "error" ? (
                 <>
-                  <Text style={styles.error}>{entitlement.error.message}</Text>
+                  <Text style={styles.error}>{getNativeErrorMessage(entitlement.error)}</Text>
                   <Pressable accessibilityRole="button" onPress={() => void refreshEntitlement()} style={styles.retryButton}>
                     <Text style={styles.retryText}>Retry account status</Text>
                   </Pressable>
@@ -509,12 +507,17 @@ export default function NativeMessagesScreen({ folder = "messages" }: { folder?:
           ) : null}
 
           {error && !loading ? (
-            <View style={[styles.stateCard, isVibesPro && styles.premiumCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-              <Text accessibilityRole="alert" style={[styles.error, { color: colors.text }]}>{error}</Text>
-              <Pressable accessibilityRole="button" onPress={() => void loadThreads()} style={[styles.retryButton, { backgroundColor: colors.accent }]}>
-                <Text style={[styles.retryText, { color: colors.accentText }]}>Try again</Text>
-              </Pressable>
-            </View>
+            <NativeErrorNotice
+              compact={visibleThreads.length > 0}
+              error={error}
+              onRetry={() => {
+                if (threadsQuery.isError || cacheError || status === "offlineDeferred") {
+                  void loadThreads();
+                } else {
+                  void actionsQuery.refetch();
+                }
+              }}
+            />
           ) : null}
           {loading ? (
             <NativeConversationRowsSkeleton count={5} />
@@ -538,9 +541,13 @@ export default function NativeMessagesScreen({ folder = "messages" }: { folder?:
                     pressed && (isLiquidGlass ? NATIVE_LIQUID_GLASS_PRESSED : styles.pressed),
                   ]}
                 >
-                  <View style={[styles.avatar, isVibesPro && styles.premiumAvatar, { backgroundColor: colors.control, borderColor: colors.border }]}>
-                    <Text style={[styles.avatarText, { color: colors.text }]}>{thread.otherUsername.slice(0, 1).toUpperCase()}</Text>
-                  </View>
+                  {thread.otherProfilePic ? (
+                    <Image source={{ uri: thread.otherProfilePic }} style={[styles.avatar, isVibesPro && styles.premiumAvatar]} />
+                  ) : (
+                    <View style={[styles.avatar, isVibesPro && styles.premiumAvatar, { backgroundColor: colors.control, borderColor: colors.border }]}>
+                      <Text style={[styles.avatarText, { color: colors.text }]}>{thread.otherUsername.slice(0, 1).toUpperCase()}</Text>
+                    </View>
+                  )}
                   <View style={styles.threadCopy}>
                       <Text numberOfLines={1} style={[styles.username, isVibesPro && styles.vibesProText, { color: colors.text }]}>
                         {pinnedIds.includes(thread.conversationId) ? "📌 " : ""}

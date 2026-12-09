@@ -1,0 +1,590 @@
+-- ARCHIVED: local V1 delivery tests; incompatible with the deployed production V2 contract.
+-- Retained for reference and must not be run with Migration A.
+begin;
+
+select plan(34);
+
+insert into auth.users (
+  id,
+  aud,
+  role,
+  email,
+  encrypted_password,
+  email_confirmed_at,
+  raw_app_meta_data,
+  raw_user_meta_data,
+  created_at,
+  updated_at
+)
+values
+  (
+    '10000000-0000-4000-8000-000000000001',
+    'authenticated',
+    'authenticated',
+    'notification-preferences-a@example.invalid',
+    '',
+    now(),
+    '{}'::jsonb,
+    '{}'::jsonb,
+    now(),
+    now()
+  ),
+  (
+    '10000000-0000-4000-8000-000000000002',
+    'authenticated',
+    'authenticated',
+    'notification-preferences-b@example.invalid',
+    '',
+    now(),
+    '{}'::jsonb,
+    '{}'::jsonb,
+    now(),
+    now()
+  )
+on conflict (id) do nothing;
+
+insert into public.notification_preferences (
+  user_id,
+  messages,
+  incoming_calls,
+  missed_calls,
+  calls_in_progress,
+  outgoing_calls,
+  post_likes,
+  post_comments,
+  new_followers,
+  service_updates
+)
+values (
+  '10000000-0000-4000-8000-000000000001',
+  false,
+  true,
+  false,
+  true,
+  false,
+  true,
+  false,
+  true,
+  false
+)
+on conflict (user_id) do nothing;
+
+select ok(
+  has_function_privilege('service_role', 'public.native_authorize_call_push_submission(uuid[],integer[])', 'EXECUTE')
+    and not has_function_privilege('authenticated', 'public.native_authorize_call_push_submission(uuid[],integer[])', 'EXECUTE')
+    and not has_function_privilege('anon', 'public.native_authorize_call_push_submission(uuid[],integer[])', 'EXECUTE'),
+  'only service_role can execute final call-push authorization'
+);
+
+select set_config('request.jwt.claim.role', 'service_role', true);
+select set_config('request.jwt.claims', '{"role":"service_role"}', true);
+
+insert into public.conversations (id, user_1, user_2)
+values (
+  '20000000-0000-4000-8000-000000000001',
+  '10000000-0000-4000-8000-000000000001',
+  '10000000-0000-4000-8000-000000000002'
+);
+
+insert into public.call_history (
+  id, conversation_id, caller_id, recipient_id, call_type, status
+)
+values
+  (
+    '30000000-0000-4000-8000-000000000001',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    'ringing'
+  ),
+  (
+    '30000000-0000-4000-8000-000000000002',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    'audio',
+    'ringing'
+  ),
+  (
+    '30000000-0000-4000-8000-000000000003',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    'ringing'
+  );
+
+insert into public.native_call_invitations (
+  id, call_history_id, conversation_id, caller_id, callee_id, call_type, idempotency_key, expires_at
+)
+values
+  (
+    '40000000-0000-4000-8000-000000000001',
+    '30000000-0000-4000-8000-000000000001',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    '60000000-0000-4000-8000-000000000001',
+    now() + interval '1 minute'
+  ),
+  (
+    '40000000-0000-4000-8000-000000000002',
+    '30000000-0000-4000-8000-000000000002',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    'audio',
+    '60000000-0000-4000-8000-000000000002',
+    now() + interval '1 minute'
+  ),
+  (
+    '40000000-0000-4000-8000-000000000003',
+    '30000000-0000-4000-8000-000000000003',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    '60000000-0000-4000-8000-000000000003',
+    now() + interval '1 minute'
+  );
+
+insert into public.native_push_devices (
+  id, user_id, installation_id, expo_push_token, platform
+)
+values
+  (
+    '50000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000001',
+    '70000000-0000-4000-8000-000000000001',
+    'ExponentPushToken[preference-test-a]',
+    'ios'
+  ),
+  (
+    '50000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000002',
+    '70000000-0000-4000-8000-000000000002',
+    'ExponentPushToken[preference-test-b]',
+    'android'
+  );
+
+insert into public.call_history (
+  id, conversation_id, caller_id, recipient_id, call_type, status
+)
+values
+  (
+    '30000000-0000-4000-8000-000000000004',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    'ringing'
+  ),
+  (
+    '30000000-0000-4000-8000-000000000005',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    'ringing'
+  ),
+  (
+    '30000000-0000-4000-8000-000000000006',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    'ringing'
+  ),
+  (
+    '30000000-0000-4000-8000-000000000007',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    'ringing'
+  ),
+  (
+    '30000000-0000-4000-8000-000000000008',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    'ringing'
+  );
+
+insert into public.native_call_invitations (
+  id, call_history_id, conversation_id, caller_id, callee_id, call_type, idempotency_key, expires_at
+)
+values
+  (
+    '40000000-0000-4000-8000-000000000004',
+    '30000000-0000-4000-8000-000000000004',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    '60000000-0000-4000-8000-000000000004',
+    now() + interval '1 hour'
+  ),
+  (
+    '40000000-0000-4000-8000-000000000005',
+    '30000000-0000-4000-8000-000000000005',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    '60000000-0000-4000-8000-000000000005',
+    now() + interval '1 hour'
+  ),
+  (
+    '40000000-0000-4000-8000-000000000006',
+    '30000000-0000-4000-8000-000000000006',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    '60000000-0000-4000-8000-000000000006',
+    now() + interval '1 hour'
+  ),
+  (
+    '40000000-0000-4000-8000-000000000007',
+    '30000000-0000-4000-8000-000000000007',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    '60000000-0000-4000-8000-000000000007',
+    now() + interval '1 hour'
+  ),
+  (
+    '40000000-0000-4000-8000-000000000008',
+    '30000000-0000-4000-8000-000000000008',
+    '20000000-0000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-000000000002',
+    '10000000-0000-4000-8000-000000000001',
+    'audio',
+    '60000000-0000-4000-8000-000000000008',
+    now() + interval '1 hour'
+  );
+
+set local role service_role;
+
+select is(
+  (select attempt_generation
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000001')),
+  1,
+  'an enabled incoming-call preference claims generation one'
+);
+select is(
+  (select count(*)::integer
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000001')),
+  0,
+  'a duplicate claim does not claim an active sending delivery twice'
+);
+
+reset role;
+update public.notification_preferences
+set incoming_calls = false
+where user_id = '10000000-0000-4000-8000-000000000001';
+set local role service_role;
+
+select is(
+  (select count(*)::integer
+    from public.native_authorize_call_push_submission(
+      array(select id from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000001'),
+      array(select attempt_generation from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000001')
+    )),
+  0,
+  'a preference disabled after claim suppresses the delivery before authorization'
+);
+select is(
+  (select count(*)::integer
+   from public.native_authorize_call_push_submission(
+     array(select id from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000001'),
+     array(select attempt_generation from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000001')
+   )),
+  0,
+  'a suppressed delivery cannot be authorized again'
+);
+select is(
+  (select status
+   from public.native_call_push_deliveries
+   where invitation_id = '40000000-0000-4000-8000-000000000001'),
+  'suppressed',
+  'the delivery is stored in the suppressed state'
+);
+select is(
+  (select count(*)::integer
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000003')),
+  0,
+  'an already-disabled incoming-call preference prevents delivery creation'
+);
+select is(
+  (select attempt_generation
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000002')),
+  1,
+  'a user with no preference row can claim the default-enabled call'
+);
+select is(
+  (
+    select authorized
+    from public.native_authorize_call_push_submission(
+      array(select id from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000002'),
+      array(select attempt_generation from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000002')
+    )
+  ),
+  true,
+  'an enabled incoming-call preference authorizes submission'
+);
+select is(
+  (select status
+   from public.native_call_push_deliveries
+   where invitation_id = '40000000-0000-4000-8000-000000000002'),
+  'authorized',
+  'authorized delivery state is persisted before provider submission'
+);
+select is(
+  (select count(*)::integer
+   from public.native_authorize_call_push_submission(
+     array(select id from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000002'),
+     array(select attempt_generation from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000002')
+   )),
+  0,
+  'a repeated authorization cannot authorize the same generation twice'
+);
+
+update public.native_call_push_deliveries
+set updated_at = now() - interval '3 minutes'
+where invitation_id = '40000000-0000-4000-8000-000000000002';
+
+select is(
+  (select attempt_generation
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000002')),
+  2,
+  'a reclaimed delivery receives a new attempt generation'
+);
+select is(
+  (select count(*)::integer
+   from public.native_authorize_call_push_submission(
+     array(select id from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000002'),
+     array[1]
+   )),
+  0,
+  'a stale worker cannot authorize a newer attempt'
+);
+select throws_ok(
+  $$select public.native_record_push_result(
+    (select id from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000002'),
+    1,
+    'provider_ticketed',
+    'stale-worker-ticket',
+    null,
+    false
+  )$$,
+  'P0001',
+  'push delivery attempt is stale or no longer authorized',
+  'a stale worker result fails without updating the current attempt'
+);
+select is(
+  (select status || ':' || attempt_generation::text
+   from public.native_call_push_deliveries
+   where invitation_id = '40000000-0000-4000-8000-000000000002'),
+  'sending:2',
+  'a stale result leaves the reclaimed attempt unchanged'
+);
+
+reset role;
+insert into public.notification_preferences (user_id, incoming_calls)
+values ('10000000-0000-4000-8000-000000000002', true)
+on conflict (user_id) do update set incoming_calls = true;
+update public.notification_preferences
+set incoming_calls = false
+where user_id = '10000000-0000-4000-8000-000000000002';
+set local role service_role;
+
+select is(
+  (select count(*)::integer
+    from public.native_authorize_call_push_submission(
+      array(select id from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000002'),
+      array(select attempt_generation from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000002')
+    )),
+  0,
+  'a preference disabled after reclaim suppresses the current generation'
+);
+select is(
+  (select count(*)::integer
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000002')),
+  0,
+  'a suppressed delivery is never reclaimed'
+);
+select is(
+  (select status from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000002'),
+  'suppressed',
+  'the reclaimed delivery is terminally suppressed'
+);
+
+reset role;
+update public.notification_preferences
+set incoming_calls = true
+where user_id = '10000000-0000-4000-8000-000000000001';
+set local role service_role;
+
+select is(
+  (select count(*)::integer
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000004')),
+  1,
+  'an eligible delivery is claimed before invitation expiration'
+);
+update public.native_call_invitations
+set expires_at = now() - interval '1 second'
+where id = '40000000-0000-4000-8000-000000000004';
+select is(
+  public.native_expire_call_invitations(),
+  1,
+  'the expiry worker expires the invitation'
+);
+select is(
+  (select status from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000004'),
+  'suppressed',
+  'expiration suppresses a previously claimed delivery'
+);
+
+select is(
+  (select count(*)::integer
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000005')),
+  1,
+  'a delivery is claimed before device revocation'
+);
+update public.native_push_devices
+set active = false, revoked_at = now()
+where id = '50000000-0000-4000-8000-000000000001';
+select is(
+  (select status from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000005'),
+  'suppressed',
+  'revoking a device suppresses its in-flight deliveries'
+);
+select is(
+  (select count(*)::integer
+   from public.native_authorize_call_push_submission(
+     array(select id from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000005'),
+     array(select attempt_generation from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000005')
+   )),
+  0,
+  'a revoked device cannot be authorized after claim'
+);
+update public.native_push_devices
+set active = true, revoked_at = null
+where id = '50000000-0000-4000-8000-000000000001';
+
+select is(
+  (select attempt_generation
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000006')),
+  1,
+  'the first failed attempt receives generation one'
+);
+select public.native_authorize_call_push_submission(
+  array(select id from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000006'),
+  array(select attempt_generation from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000006')
+);
+select public.native_record_push_result(
+  id, attempt_generation, 'failed', null, 'EXPO_TICKET_ERROR', false
+)
+from public.native_call_push_deliveries
+where invitation_id = '40000000-0000-4000-8000-000000000006';
+
+select is(
+  (select attempt_generation
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000006')),
+  2,
+  'the second failed attempt receives generation two'
+);
+select public.native_authorize_call_push_submission(
+  array(select id from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000006'),
+  array(select attempt_generation from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000006')
+);
+select public.native_record_push_result(
+  id, attempt_generation, 'failed', null, 'EXPO_TICKET_ERROR', false
+)
+from public.native_call_push_deliveries
+where invitation_id = '40000000-0000-4000-8000-000000000006';
+
+select is(
+  (select attempt_generation
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000006')),
+  3,
+  'the third failed attempt receives generation three'
+);
+select public.native_authorize_call_push_submission(
+  array(select id from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000006'),
+  array(select attempt_generation from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000006')
+);
+select public.native_record_push_result(
+  id, attempt_generation, 'failed', null, 'EXPO_TICKET_ERROR', false
+)
+from public.native_call_push_deliveries
+where invitation_id = '40000000-0000-4000-8000-000000000006';
+select is(
+  (select status from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000006'),
+  'exhausted',
+  'the maximum failed attempt transitions to exhausted'
+);
+select is(
+  (select count(*)::integer
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000006')),
+  0,
+  'an exhausted delivery is never reclaimed'
+);
+
+select is(
+  (select attempt_generation
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000007')),
+  1,
+  'a successful delivery attempt receives a generation'
+);
+select public.native_authorize_call_push_submission(
+  array(select id from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000007'),
+  array(select attempt_generation from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000007')
+);
+select public.native_record_push_result(
+  id, attempt_generation, 'provider_ticketed', 'expo-ticket-success', null, false
+)
+from public.native_call_push_deliveries
+where invitation_id = '40000000-0000-4000-8000-000000000007';
+select is(
+  (select status || ':' || expo_ticket_id
+   from public.native_call_push_deliveries
+   where invitation_id = '40000000-0000-4000-8000-000000000007'),
+  'provider_ticketed:expo-ticket-success',
+  'a current authorized attempt persists its Expo ticket for receipt processing'
+);
+
+select is(
+  (select attempt_generation
+   from public.native_claim_call_push_deliveries('40000000-0000-4000-8000-000000000008')),
+  1,
+  'an Expo token-result test receives a current generation'
+);
+select public.native_authorize_call_push_submission(
+  array(select id from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000008'),
+  array(select attempt_generation from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000008')
+);
+select public.native_record_push_result(
+  id, attempt_generation, 'stale_token', null, 'DeviceNotRegistered', true
+)
+from public.native_call_push_deliveries
+where invitation_id = '40000000-0000-4000-8000-000000000008';
+select is(
+  (select status from public.native_call_push_deliveries where invitation_id = '40000000-0000-4000-8000-000000000008'),
+  'stale_token',
+  'stale_token is reserved for an Expo-confirmed invalid token'
+);
+select is(
+  (select active from public.native_push_devices where id = '50000000-0000-4000-8000-000000000001'),
+  false,
+  'an Expo-confirmed invalid token deactivates the device'
+);
+
+select * from finish();
+rollback;

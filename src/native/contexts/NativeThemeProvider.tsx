@@ -1,7 +1,12 @@
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { ActivityIndicator, View } from "react-native";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { NativeEntitlementState } from "../lib/entitlement";
+import {
+  nativeThemePreferenceKey,
+  NATIVE_THEME_LEGACY_KEY,
+  readNativeDevicePreference,
+  removeNativeDevicePreference,
+  writeNativeDevicePreference,
+} from "../lib/nativeDevicePreferences";
 import { useNativeEntitlement } from "./NativeEntitlementProvider";
 import { useNativeAuth } from "./NativeAuthProvider";
 
@@ -17,11 +22,19 @@ export type NativeTheme =
   | "rainbow"
   | "liquidGlass";
 
-export const NATIVE_THEME_OPTIONS: Array<{
+export type NativeThemeOption = {
   value: NativeTheme;
   label: string;
   swatch: readonly [string, string, ...string[]];
-}> = [
+};
+
+export const NATIVE_STANDARD_THEME_OPTION: NativeThemeOption = {
+  value: "standard",
+  label: "Standard",
+  swatch: ["#e8f8ff", "#dbeafe"],
+};
+
+export const NATIVE_THEME_OPTIONS: NativeThemeOption[] = [
   { value: "dark", label: "Dark", swatch: ["#05070b", "#111827"] },
   { value: "bluesky", label: "BlueSky", swatch: ["#0b3b78", "#54b8ff"] },
   { value: "white", label: "White", swatch: ["#ffffff", "#cbd5e1"] },
@@ -41,9 +54,11 @@ type NativeThemeContextValue = {
   setTheme: (theme: NativeTheme) => Promise<void>;
 };
 
-const LEGACY_STORAGE_KEY = "metoyou-native-theme";
-const STORAGE_KEY_PREFIX = "metoyou-native-theme:";
 const NativeThemeContext = createContext<NativeThemeContextValue | null>(null);
+
+function isNativeTheme(value: string | null): value is NativeTheme {
+  return value === "standard" || NATIVE_THEME_OPTIONS.some((option) => option.value === value);
+}
 
 export type NativeThemePalette = {
   background: readonly [string, string, string];
@@ -184,15 +199,19 @@ export function NativeThemeProvider({ children }: { children: ReactNode }) {
   const userId = cacheUserId;
   const isVibesPro = entitlement.status === "vibesPro";
   const [theme, setThemeState] = useState<NativeTheme>("standard");
+  const [hasSavedTheme, setHasSavedTheme] = useState(false);
   const [ready, setReady] = useState(false);
   const [loadedUserId, setLoadedUserId] = useState<string | null>(null);
+  const preferenceVersion = useRef(0);
   const themeReady = ready && loadedUserId === userId;
 
   useEffect(() => {
     let active = true;
+    const version = ++preferenceVersion.current;
     setReady(false);
     setLoadedUserId(null);
     setThemeState("standard");
+    setHasSavedTheme(false);
     if (!userId) {
       setReady(true);
       setLoadedUserId(null);
@@ -200,28 +219,27 @@ export function NativeThemeProvider({ children }: { children: ReactNode }) {
         active = false;
       };
     }
-    if (entitlement.status === "loading" || entitlement.status === "unknown") {
-      return () => {
-        active = false;
-      };
-    }
-
     void (async () => {
       try {
-        if (entitlement.status === "vibesPro") {
-          const userStorageKey = `${STORAGE_KEY_PREFIX}${userId}`;
-          const savedTheme = await AsyncStorage.getItem(userStorageKey);
-          const restoredTheme = NATIVE_THEME_OPTIONS.find((option) => option.value === savedTheme)?.value;
-          if (active && restoredTheme) {
-            setThemeState(restoredTheme);
-          } else if (active) {
-            setThemeState("dark");
+        const userStorageKey = nativeThemePreferenceKey(userId);
+        let savedTheme = await readNativeDevicePreference(userStorageKey);
+        if (savedTheme === null) {
+          const legacyTheme = await readNativeDevicePreference(NATIVE_THEME_LEGACY_KEY);
+          if (legacyTheme === "dark" || legacyTheme === "bluesky") {
+            await writeNativeDevicePreference(userStorageKey, legacyTheme);
+            await removeNativeDevicePreference(NATIVE_THEME_LEGACY_KEY);
+            savedTheme = legacyTheme;
           }
+        }
+        if (!active || preferenceVersion.current !== version) return;
+        if (isNativeTheme(savedTheme)) {
+          setThemeState(savedTheme);
+          setHasSavedTheme(true);
         }
       } catch (cause: unknown) {
         console.warn("Could not restore the saved native theme.", cause);
       } finally {
-        if (active) {
+        if (active && preferenceVersion.current === version) {
           setLoadedUserId(userId);
           setReady(true);
         }
@@ -230,64 +248,49 @@ export function NativeThemeProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false;
     };
-  }, [entitlement.status, userId]);
-
-  useEffect(() => {
-    if (!userId || !isVibesPro) return;
-    let active = true;
-    void (async () => {
-      try {
-        const userStorageKey = `${STORAGE_KEY_PREFIX}${userId}`;
-        if (await AsyncStorage.getItem(userStorageKey) !== null) return;
-        const legacyTheme = await AsyncStorage.getItem(LEGACY_STORAGE_KEY);
-        if (!active || (legacyTheme !== "dark" && legacyTheme !== "bluesky")) return;
-        await AsyncStorage.setItem(userStorageKey, legacyTheme);
-        await AsyncStorage.removeItem(LEGACY_STORAGE_KEY);
-        if (active) setThemeState(legacyTheme);
-      } catch (cause: unknown) {
-        console.warn("Could not migrate the saved native theme.", cause);
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [isVibesPro, userId]);
+  }, [userId]);
 
   const setTheme = useCallback(async (nextTheme: NativeTheme) => {
-    if (!themeReady) throw new Error("The account theme is still loading.");
     if (!userId) throw new Error("Sign in before changing the app theme.");
-    if (entitlement.status === "loading" || entitlement.status === "unknown") {
-      throw new Error("VibesPro access is still loading.");
+    if (nextTheme !== "standard" && !isVibesPro) {
+      if (entitlement.status === "error") throw entitlement.error;
+      if (entitlement.status === "free") throw new Error("Only the Standard theme is available to free accounts.");
+      throw new Error("VibesPro access must be confirmed before selecting a premium theme.");
     }
-    if (entitlement.status === "error") throw entitlement.error;
-    if (!isVibesPro) {
-      if (nextTheme !== "standard") throw new Error("Only the Standard theme is available to free accounts.");
-      await AsyncStorage.setItem(`${STORAGE_KEY_PREFIX}${userId}`, "standard");
-      setThemeState("standard");
-      return;
-    }
-    if (nextTheme === "standard") throw new Error("Standard is not a VibesPro theme.");
-    await AsyncStorage.setItem(`${STORAGE_KEY_PREFIX}${userId}`, nextTheme);
+
+    const previousTheme = theme;
+    const previousHasSavedTheme = hasSavedTheme;
+    const version = ++preferenceVersion.current;
     setThemeState(nextTheme);
-  }, [entitlement, isVibesPro, themeReady, userId]);
+    setHasSavedTheme(true);
+    setLoadedUserId(userId);
+    setReady(true);
+    try {
+      await writeNativeDevicePreference(nativeThemePreferenceKey(userId), nextTheme);
+    } catch (cause) {
+      if (preferenceVersion.current === version) {
+        setThemeState(previousTheme);
+        setHasSavedTheme(previousHasSavedTheme);
+      }
+      throw cause;
+    }
+  }, [entitlement, hasSavedTheme, isVibesPro, theme, userId]);
 
   const value = useMemo(
     () => ({
-      theme: isVibesPro && themeReady ? theme : "standard",
+      theme: userId && themeReady && entitlement.status !== "free"
+        ? hasSavedTheme ? theme : isVibesPro ? "dark" : "standard"
+        : "standard",
       ready: themeReady,
       isVibesPro,
       entitlement,
       setTheme,
     }),
-    [entitlement, isVibesPro, setTheme, theme, themeReady],
+    [entitlement, hasSavedTheme, isVibesPro, setTheme, theme, themeReady, userId],
   );
   return (
     <NativeThemeContext.Provider value={value}>
-      {themeReady ? children : (
-        <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: NATIVE_THEME_COLORS.standard.surface }}>
-          <ActivityIndicator color={NATIVE_THEME_COLORS.standard.accent} />
-        </View>
-      )}
+      {children}
     </NativeThemeContext.Provider>
   );
 }

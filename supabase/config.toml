@@ -6,3 +6,6 @@ verify_jwt = true
 
 [functions.native-push-receipts]
 verify_jwt = true
+
+[functions.media-storage]
+verify_jwt = true

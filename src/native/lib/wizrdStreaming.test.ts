@@ -234,4 +234,24 @@ describe("streamWizrdChat", () => {
     incompleteXhr.finish();
     await expect(incomplete).rejects.toThrow("ended before it was complete");
   });
+
+  it("aborts an active response when the caller requests cancellation", async () => {
+    const xhr = new FakeXhr();
+    const controller = new AbortController();
+    const pending = streamWizrdChat({
+      endpoint: "https://project.supabase.co/functions/v1/wizrd-chat",
+      anonKey: "anon",
+      accessToken: "session",
+      conversationId: null,
+      message: "Hello",
+      signal: controller.signal,
+      onText: () => undefined,
+    }, () => xhr);
+
+    xhr.emit(deltaEvent("partial"));
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(xhr.aborted).toBe(true);
+  });
 });

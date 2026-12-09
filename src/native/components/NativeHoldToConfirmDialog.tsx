@@ -10,6 +10,7 @@ import {
 } from "react-native";
 import Svg, { Circle, Path } from "react-native-svg";
 import NativeBlurBackdrop from "./NativeBlurBackdrop";
+import { requireNativeConnectionForAction } from "../lib/networkStatus";
 
 const HOLD_DURATION_MS = 5_000;
 const SCAN_PHASES = ["Processing", "Initializing", "Verifying", "Confirming", "Confirming"];
@@ -39,6 +40,8 @@ export default function NativeHoldToConfirmDialog({
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const startedAtRef = useRef<number | null>(null);
   const cancelOnReleaseRef = useRef(false);
+  const pendingConnectionCheckRef = useRef(false);
+  const pressHeldRef = useRef(false);
   const scanLine = useRef(new Animated.Value(0)).current;
 
   const clearScan = () => {
@@ -50,10 +53,25 @@ export default function NativeHoldToConfirmDialog({
     setProgress(0);
   };
 
-  const beginScan = (cancelOnRelease: boolean) => {
-    if (!visible || busy || intervalRef.current !== null) return;
-    startedAtRef.current = Date.now();
+  const beginScan = async (cancelOnRelease: boolean) => {
+    if (!visible || busy || intervalRef.current !== null || pendingConnectionCheckRef.current) return;
+    pendingConnectionCheckRef.current = true;
     cancelOnReleaseRef.current = cancelOnRelease;
+    pressHeldRef.current = true;
+    setScanning(true);
+    const hasConnection = await requireNativeConnectionForAction(onCancel);
+    pendingConnectionCheckRef.current = false;
+    if (!hasConnection) {
+      setScanning(false);
+      setProgress(0);
+      return;
+    }
+    if (cancelOnRelease && !pressHeldRef.current) {
+      cancelOnReleaseRef.current = false;
+      setScanning(false);
+      return;
+    }
+    startedAtRef.current = Date.now();
     setProgress(0);
     setScanning(true);
     intervalRef.current = setInterval(() => {
@@ -72,7 +90,9 @@ export default function NativeHoldToConfirmDialog({
   };
 
   const cancelEarly = () => {
-    if (!cancelOnReleaseRef.current || intervalRef.current === null) return;
+    if (!cancelOnReleaseRef.current) return;
+    pressHeldRef.current = false;
+    if (pendingConnectionCheckRef.current || intervalRef.current === null) return;
     clearScan();
   };
 
@@ -133,9 +153,9 @@ export default function NativeHoldToConfirmDialog({
           accessibilityState={{ disabled: busy, selected: scanning }}
           disabled={busy}
           onAccessibilityAction={(event) => {
-            if (event.nativeEvent.actionName === "activate") beginScan(false);
+            if (event.nativeEvent.actionName === "activate") void beginScan(false);
           }}
-          onPressIn={() => beginScan(true)}
+          onPressIn={() => void beginScan(true)}
           onPressOut={cancelEarly}
           style={({ pressed }) => [
             styles.scanner,

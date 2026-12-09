@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import {
+  AppState,
   ActivityIndicator,
   Alert,
   FlatList,
@@ -43,14 +44,18 @@ import { useNativePresence } from "../contexts/NativePresenceProvider";
 import { nativeSupabase } from "../lib/supabase";
 import {
   deleteNativeMessage,
+  clearNativeChatMediaUrlCache,
+  cleanupUnreferencedNativeChatUpload,
   editNativeMessage,
   fetchNativeChatRecipient,
   fetchNativeConversationMessages,
   markNativeMessagesAsRead,
+  prepareNativeChatForwardUpload,
   type NativeMessageCursor,
   type NativeChatAttachment,
   type NativeChatUpload,
   reactToNativeMessage,
+  resolveNativeChatMediaUrl,
   resolveNativeConversation,
   sendNativeMessage,
   subscribeToNativeMessages,
@@ -69,6 +74,10 @@ import NativeGlassSurface, { NATIVE_LIQUID_GLASS_PRESSED } from "./NativeGlassSu
 import { NativeChatSkeleton } from "./NativeScreenSkeletons";
 import { getPresenceLabel } from "../../lib/presenceStatus";
 import { getNativeCallUnavailableReason, getNativeRuntimeDiagnostics } from "../lib/nativeRuntimeDiagnostics";
+import { parseMediaReference } from "../../lib/mediaReference";
+import { classifyNativeError, getNativeErrorMessage, reportNativeError } from "../lib/nativeErrorPresentation";
+import NativeErrorNotice from "./NativeErrorNotice";
+import { NATIVE_OFFLINE_MESSAGE } from "../lib/networkStatus";
 
 const EMOJIS = ["😀", "😂", "❤️", "🔥", "👍", "🎉", "😍", "🤔", "😎", "🙏", "😢", "👏"];
 const QUICK_REACTIONS = ["❤️", "😂", "🔥", "😭", "👍"];
@@ -77,6 +86,7 @@ type Recipient = {
   id: string;
   username: string;
   profile_pic: string | null;
+  displayName?: string;
 };
 
 type NativeConversationMessagePage = Awaited<ReturnType<typeof fetchNativeConversationMessages>>;
@@ -139,6 +149,64 @@ function getReplyText(message: Message) {
 function getMetadataText(message: Message, key: string) {
   const value = message.metadata?.[key];
   return typeof value === "string" ? value : null;
+}
+
+function NativeResolvedChatMedia({
+  reference,
+  messageId,
+  userId,
+  onError,
+  children,
+}: {
+  reference: string;
+  messageId: string;
+  userId: string;
+  onError: (cause: unknown) => void;
+  children: (uri: string | null) => ReactNode;
+}) {
+  const isPrivate = parseMediaReference(reference).kind === "r2-private";
+  const [uri, setUri] = useState<string | null>(isPrivate ? null : reference);
+  useEffect(() => {
+    setUri(isPrivate ? null : reference);
+    let active = true;
+    let refreshAt = 0;
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const resolve = async (refresh = false) => {
+      try {
+        const resolved = await resolveNativeChatMediaUrl(
+          reference,
+          messageId,
+          userId,
+          refresh,
+        );
+        if (!active) return;
+        setUri(resolved);
+        if (isPrivate) {
+          refreshAt = Date.now() + 4 * 60_000;
+          if (refreshTimer) clearTimeout(refreshTimer);
+          refreshTimer = setTimeout(() => void resolve(true), 4 * 60_000);
+        }
+      } catch (cause) {
+        if (active) {
+          setUri(null);
+          onError(cause);
+        }
+      }
+    };
+    if (isPrivate) void resolve();
+    else setUri(reference);
+    const appStateSubscription = AppState.addEventListener("change", (state) => {
+      if (active && isPrivate && state === "active" && refreshAt && Date.now() >= refreshAt) {
+        void resolve(true);
+      }
+    });
+    return () => {
+      active = false;
+      if (refreshTimer) clearTimeout(refreshTimer);
+      appStateSubscription.remove();
+    };
+  }, [isPrivate, messageId, onError, reference, userId]);
+  return children(uri);
 }
 
 function NativeVoiceMessage({ uri, mine, isVibesPro }: { uri: string; mine: boolean; isVibesPro: boolean }) {
@@ -241,10 +309,26 @@ function RecordingWaveform({ samples, isVibesPro }: { samples: number[]; isVibes
 }
 
 export default function NativeChatScreen() {
-  const { recipientId: routeRecipientId } = useLocalSearchParams<{ recipientId: string | string[] }>();
+  const {
+    recipientId: routeRecipientId,
+    conversationId: routeConversationIdParam,
+    recipientName: routeRecipientNameParam,
+    recipientUsername: routeRecipientUsernameParam,
+    recipientAvatar: routeRecipientAvatarParam,
+  } = useLocalSearchParams<{
+    recipientId: string | string[];
+    conversationId?: string | string[];
+    recipientName?: string | string[];
+    recipientUsername?: string | string[];
+    recipientAvatar?: string | string[];
+  }>();
   const recipientId = Array.isArray(routeRecipientId) ? routeRecipientId[0] : routeRecipientId;
+  const routeConversationId = Array.isArray(routeConversationIdParam) ? routeConversationIdParam[0] : routeConversationIdParam;
+  const routeRecipientName = Array.isArray(routeRecipientNameParam) ? routeRecipientNameParam[0] : routeRecipientNameParam;
+  const routeRecipientUsername = Array.isArray(routeRecipientUsernameParam) ? routeRecipientUsernameParam[0] : routeRecipientUsernameParam;
+  const routeRecipientAvatar = Array.isArray(routeRecipientAvatarParam) ? routeRecipientAvatarParam[0] : routeRecipientAvatarParam;
   const router = useRouter();
-  const { session, loading: authLoading } = useNativeAuth();
+  const { session, loading: authLoading, status } = useNativeAuth();
   const { entitlement } = useNativeEntitlement();
   const { theme } = useNativeTheme();
   const insets = useSafeAreaInsets();
@@ -284,9 +368,21 @@ export default function NativeChatScreen() {
     staleTime: 60_000,
     gcTime: 10 * 60_000,
   });
-  const recipient = conversationQuery.data?.recipient ?? null;
+  const recipient = conversationQuery.data?.recipient ?? (
+    recipientId && (routeRecipientName || routeRecipientUsername || routeRecipientAvatar)
+      ? {
+          id: recipientId,
+          username: routeRecipientUsername || routeRecipientName || "Conversation",
+          profile_pic: routeRecipientAvatar || null,
+          displayName: routeRecipientName || routeRecipientUsername,
+        }
+      : null
+  );
   const conversationId = conversationQuery.data?.conversation.id ?? null;
-  const messagesQueryKey = nativeConversationMessagesQueryKey(userId ?? "", conversationId ?? "");
+  const messagesQueryKey = nativeConversationMessagesQueryKey(
+    userId ?? "",
+    conversationId ?? routeConversationId ?? "",
+  );
   const messagesQuery = useInfiniteQuery({
     queryKey: messagesQueryKey,
     queryFn: ({ pageParam }) => fetchNativeConversationMessages(conversationId!, pageParam),
@@ -317,15 +413,18 @@ export default function NativeChatScreen() {
     !(hasOutgoingMessages && hasIncomingMessages),
   );
   const loading = authLoading || Boolean(
-    userId && recipientId && (
-      conversationQuery.isPending || (conversationId && messagesQuery.isPending)
+    status !== "offlineDeferred" && userId && recipientId && (
+      (conversationQuery.isPending && messages.length === 0) ||
+      (conversationId && messagesQuery.isPending && messages.length === 0)
     ),
   );
-  const initialLoadError = !conversationQuery.data && conversationQuery.isError
+  const initialLoadError = messages.length === 0 && !conversationQuery.data && conversationQuery.isError
     ? conversationQuery.error
-    : !messagesQuery.data && messagesQuery.isError
+    : messages.length === 0 && !messagesQuery.data && messagesQuery.isError
       ? messagesQuery.error
-      : null;
+      : messages.length === 0 && status === "offlineDeferred"
+        ? new Error(NATIVE_OFFLINE_MESSAGE)
+        : null;
   const updateCachedMessages = useCallback((update: (message: Message) => Message) => {
     queryClient.setQueryData<NativeConversationMessageCache>(
       messagesQueryKey,
@@ -365,7 +464,7 @@ export default function NativeChatScreen() {
   const [attachment, setAttachment] = useState<NativeChatAttachment | null>(null);
   const [attachmentPickerVisible, setAttachmentPickerVisible] = useState(false);
   const [pendingVoiceUri, setPendingVoiceUri] = useState<string | null>(null);
-  const [imageViewer, setImageViewer] = useState<string | null>(null);
+  const [imageViewer, setImageViewer] = useState<{ reference: string; messageId: string } | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [voiceRecordingPaused, setVoiceRecordingPaused] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
@@ -383,15 +482,23 @@ export default function NativeChatScreen() {
     setWaveformSamples((current) => [...current.slice(1), level]);
   }, [isRecording, recorderState.metering, voiceRecordingPaused]);
 
+  useEffect(() => {
+    clearNativeChatMediaUrlCache();
+    return clearNativeChatMediaUrlCache;
+  }, [userId]);
+
   const restorePlaybackAudioMode = useCallback(async () => {
     try {
       await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true });
     } catch (cause) {
-      console.error("Could not restore chat audio playback mode.", cause);
+      reportNativeError(cause);
       setError((current) => current
         ? `${current} Audio playback settings could not be restored.`
         : "Audio playback settings could not be restored.");
     }
+  }, []);
+  const reportPrivateMediaError = useCallback((cause: unknown) => {
+    setError(getNativeErrorMessage(cause));
   }, []);
 
   const sendVoiceNote = useCallback(async (uri: string) => {
@@ -402,12 +509,14 @@ export default function NativeChatScreen() {
     }
     setSending(true);
     setError(null);
+    let upload: NativeChatUpload | undefined;
     try {
       const audioUrl = await uploadNativeVoiceNote(uri, conversationId);
+      upload = { audioUrl };
       const message = await sendNativeMessage(conversationId, userId, {
         text: input.trim() || undefined,
         replyTo: replyTo ?? undefined,
-        upload: { audioUrl },
+        upload,
         messageType: "audio",
       });
       cacheMessage(message);
@@ -417,8 +526,11 @@ export default function NativeChatScreen() {
       setPendingVoiceUri(null);
       requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
     } catch (cause) {
+      if (upload) {
+        await cleanupUnreferencedNativeChatUpload(upload, conversationId);
+      }
       setPendingVoiceUri(uri);
-      setError(cause instanceof Error ? cause.message : "The voice note could not be sent.");
+      setError(getNativeErrorMessage(cause));
     } finally {
       setSending(false);
     }
@@ -439,7 +551,7 @@ export default function NativeChatScreen() {
       }
       return uri;
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to save the voice note.");
+      setError(getNativeErrorMessage(cause));
       return null;
     } finally {
       setIsRecording(false);
@@ -479,7 +591,7 @@ export default function NativeChatScreen() {
     } catch (cause) {
       setIsRecording(false);
       recordingRef.current = false;
-      setError(cause instanceof Error ? cause.message : "Unable to start voice recording.");
+      setError(getNativeErrorMessage(cause));
       await restorePlaybackAudioMode();
     }
   }, [recorder, restorePlaybackAudioMode, startRecordingClock]);
@@ -504,7 +616,7 @@ export default function NativeChatScreen() {
       try {
         new File(uri).delete();
       } catch (cause) {
-        console.warn("Could not remove cancelled voice note.", cause);
+        reportNativeError(cause);
       }
     }
     setPendingVoiceUri(null);
@@ -525,7 +637,7 @@ export default function NativeChatScreen() {
       return;
     }
     const queryError = conversationQuery.error ?? messagesQuery.error;
-    if (queryError) setError(queryError.message || "This conversation could not be opened.");
+    if (queryError) setError(getNativeErrorMessage(queryError));
   }, [authLoading, conversationQuery.error, messagesQuery.error, recipientId, userId]);
 
   useEffect(() => {
@@ -534,7 +646,7 @@ export default function NativeChatScreen() {
     if (readMarkedConversationRef.current === marker) return;
     readMarkedConversationRef.current = marker;
     void markNativeMessagesAsRead(conversationId, userId).catch((cause: unknown) => {
-      setError(cause instanceof Error ? cause.message : "Messages could not be marked as read.");
+      setError(getNativeErrorMessage(cause));
     });
   }, [conversationId, messagesQuery.data, userId]);
 
@@ -562,7 +674,7 @@ export default function NativeChatScreen() {
       }
       if (event === "INSERT" && message.sender_id !== userId) {
         void markNativeMessagesAsRead(conversationId, userId).catch((cause: unknown) => {
-          console.warn("Could not mark incoming messages as read.", cause);
+          reportNativeError(cause);
         });
       }
     });
@@ -629,7 +741,7 @@ export default function NativeChatScreen() {
       type: "broadcast",
       event: "typing",
       payload: { sender_id: userId, typing: isTyping },
-    }).catch((cause: unknown) => console.warn("Could not update typing status.", cause));
+    }).catch((cause: unknown) => reportNativeError(cause));
     if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
     if (isTyping) {
       typingTimerRef.current = setTimeout(() => {
@@ -671,7 +783,7 @@ export default function NativeChatScreen() {
         kind,
       });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to select media.");
+      setError(getNativeErrorMessage(cause));
     }
   };
 
@@ -697,7 +809,7 @@ export default function NativeChatScreen() {
         kind: "file",
       });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to select a file.");
+      setError(getNativeErrorMessage(cause));
     }
   };
 
@@ -710,8 +822,9 @@ export default function NativeChatScreen() {
     if ((!text && !attachment && !pendingVoiceUri) || !conversationId || !userId || sending || editTarget || isRecording) return;
     setSending(true);
     setError(null);
+    let upload: NativeChatUpload | undefined;
     try {
-      const upload = attachment
+      upload = attachment
         ? await uploadNativeChatAttachment(attachment, conversationId)
         : pendingVoiceUri
           ? { audioUrl: await uploadNativeVoiceNote(pendingVoiceUri, conversationId) }
@@ -733,7 +846,10 @@ export default function NativeChatScreen() {
       sendTyping("");
       requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Your message or attachment could not be sent.");
+      if (upload) {
+        await cleanupUnreferencedNativeChatUpload(upload, conversationId);
+      }
+      setError(getNativeErrorMessage(cause));
     } finally {
       setSending(false);
     }
@@ -749,7 +865,7 @@ export default function NativeChatScreen() {
       if (!result.data?.pages.at(-1)?.messages.length) suppressAutoScrollRef.current = false;
     } catch (cause) {
       suppressAutoScrollRef.current = false;
-      setError(cause instanceof Error ? cause.message : "Older messages could not be loaded.");
+      setError(getNativeErrorMessage(cause));
     }
   };
 
@@ -765,7 +881,7 @@ export default function NativeChatScreen() {
       setEditTarget(null);
       setInput("");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "The message could not be edited.");
+      setError(getNativeErrorMessage(cause));
     } finally {
       setSending(false);
     }
@@ -794,7 +910,7 @@ export default function NativeChatScreen() {
       recipientName: recipient.username,
       callType,
     }).catch((cause: unknown) => {
-      Alert.alert("Call could not start", cause instanceof Error ? cause.message : "Check your connection and try again.");
+      Alert.alert("Call could not start", getNativeErrorMessage(cause));
     });
   };
 
@@ -811,7 +927,7 @@ export default function NativeChatScreen() {
       });
       setForwardThreads(threads.filter((thread) => thread.conversationId !== conversationId));
     } catch (cause) {
-      setMessageActionError(cause instanceof Error ? cause.message : "Chats could not be loaded.");
+      setMessageActionError(getNativeErrorMessage(cause));
     } finally {
       setLoadingForwardThreads(false);
     }
@@ -821,20 +937,9 @@ export default function NativeChatScreen() {
     if (!userId || forwardingToId) return;
     setForwardingToId(thread.otherId);
     setMessageActionError(null);
-    const attachmentKeys = ["attachment_url", "attachment_name", "attachment_mime_type", "attachment_size"];
-    const attachmentMetadata = Object.fromEntries(
-      attachmentKeys
-        .filter((key) => message.metadata && key in message.metadata)
-        .map((key) => [key, message.metadata?.[key]]),
-    );
-    const upload: NativeChatUpload = {
-      imageUrl: message.image_url ?? undefined,
-      videoUrl: message.video_url ?? undefined,
-      audioUrl: message.audio_url ?? undefined,
-      ...(Object.keys(attachmentMetadata).length ? { attachmentMetadata } : {}),
-    };
-
+    let upload: NativeChatUpload | undefined;
     try {
+      upload = await prepareNativeChatForwardUpload(message, thread.conversationId, userId);
       await sendNativeMessage(thread.conversationId, userId, {
         text: message.text ?? undefined,
         upload,
@@ -845,7 +950,10 @@ export default function NativeChatScreen() {
       closeMessageActions();
       Alert.alert("Message forwarded", `Sent to ${thread.otherUsername}.`);
     } catch (cause) {
-      setMessageActionError(cause instanceof Error ? cause.message : "The message could not be forwarded.");
+      if (upload) {
+        await cleanupUnreferencedNativeChatUpload(upload, thread.conversationId);
+      }
+      setMessageActionError(getNativeErrorMessage(cause));
     } finally {
       setForwardingToId(null);
     }
@@ -861,7 +969,7 @@ export default function NativeChatScreen() {
         ? { ...item, reactions: result.reactions }
         : item);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "The reaction could not be saved.");
+      setError(getNativeErrorMessage(cause));
     }
     setSelectedMessageId(null);
   };
@@ -904,7 +1012,7 @@ export default function NativeChatScreen() {
               </View>
             )}
             <View style={styles.headerCopy}>
-              <Text numberOfLines={1} style={[styles.title, primaryText]}>{recipient?.username ?? "Conversation"}</Text>
+              <Text numberOfLines={1} style={[styles.title, primaryText]}>{recipient?.displayName ?? recipient?.username ?? "Conversation"}</Text>
               <Text style={[styles.subtitle, mutedText]}>
                 {typing ? "Typing…" : getPresenceLabel({
                   isOnline: recipientPresence.isOnline,
@@ -942,20 +1050,30 @@ export default function NativeChatScreen() {
             </View>
           ) : null}
 
-          {loading ? (
+          {loading && messages.length === 0 ? (
             <NativeChatSkeleton />
-          ) : initialLoadError ? (
-            <View style={styles.loading}>
-              <Text style={[styles.loadingText, mutedText]}>{initialLoadError.message}</Text>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => conversationQuery.data
-                  ? void messagesQuery.refetch()
-                  : void conversationQuery.refetch()}
-                style={styles.loadOlderButton}
-              >
-                <Text style={[styles.loadOlderText, mutedText]}>Try again</Text>
-              </Pressable>
+          ) : initialLoadError && messages.length === 0 ? (
+            <View style={[styles.loading, styles.empty]}>
+              {classifyNativeError(initialLoadError) === "connectivity" ? (
+                <>
+                  <Text style={[styles.emptyEmoji]}>💬</Text>
+                  <Text style={[styles.emptyTitle, primaryText]}>Conversation history unavailable offline</Text>
+                  <Text style={[styles.emptyCopy, mutedText]}>Messages that haven’t been downloaded to this device can’t be shown offline.</Text>
+                  <NativeErrorNotice
+                    error={initialLoadError}
+                    onRetry={() => conversationQuery.data
+                      ? void messagesQuery.refetch()
+                      : void conversationQuery.refetch()}
+                  />
+                </>
+              ) : (
+                <NativeErrorNotice
+                  error={initialLoadError}
+                  onRetry={() => conversationQuery.data
+                    ? void messagesQuery.refetch()
+                    : void conversationQuery.refetch()}
+                />
+              )}
             </View>
           ) : (
             <FlatList
@@ -1050,17 +1168,42 @@ export default function NativeChatScreen() {
                         </Text>
                       ) : null}
                       {item.image_url ? (
-                        <Pressable
-                          accessibilityLabel="Open image attachment"
-                          onPress={() => setImageViewer(item.image_url!)}
+                        <NativeResolvedChatMedia
+                          messageId={item.id}
+                          onError={reportPrivateMediaError}
+                          reference={item.image_url}
+                          userId={userId ?? ""}
                         >
-                          <Image source={{ uri: item.image_url }} resizeMode="cover" style={styles.imageAttachment} />
-                        </Pressable>
+                          {(uri) => (
+                            <Pressable
+                              accessibilityLabel="Open image attachment"
+                              disabled={!uri}
+                              onPress={() => setImageViewer({
+                                reference: item.image_url!,
+                                messageId: item.id,
+                              })}
+                            >
+                              <Image
+                                source={uri ? { uri } : undefined}
+                                resizeMode="cover"
+                                style={styles.imageAttachment}
+                              />
+                            </Pressable>
+                          )}
+                        </NativeResolvedChatMedia>
                       ) : null}
                       {item.video_url ? (
                         <Pressable
                           accessibilityLabel="Open video attachment"
-                          onPress={() => void Linking.openURL(item.video_url!).catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "The video could not be opened."))}
+                          onPress={() => {
+                            void resolveNativeChatMediaUrl(
+                              item.video_url!,
+                              item.id,
+                              userId ?? "",
+                            ).then((uri) => Linking.openURL(uri)).catch((cause: unknown) => {
+                              setError(getNativeErrorMessage(cause));
+                            });
+                          }}
                           style={[
                             styles.fileAttachment,
                             mine && styles.mineFileAttachment,
@@ -1081,11 +1224,30 @@ export default function NativeChatScreen() {
                           ]}>Open video</Text>
                         </Pressable>
                       ) : null}
-                      {item.audio_url ? <NativeVoiceMessage isVibesPro={isVibesPro} mine={mine} uri={item.audio_url} /> : null}
+                      {item.audio_url ? (
+                        <NativeResolvedChatMedia
+                          messageId={item.id}
+                          onError={reportPrivateMediaError}
+                          reference={item.audio_url}
+                          userId={userId ?? ""}
+                        >
+                          {(uri) => uri
+                            ? <NativeVoiceMessage key={uri} isVibesPro={isVibesPro} mine={mine} uri={uri} />
+                            : <ActivityIndicator color={mine ? outgoingBubbleTextColor : colors.accent} />}
+                        </NativeResolvedChatMedia>
+                      ) : null}
                       {fileUrl ? (
                         <Pressable
                           accessibilityLabel={`Open attachment ${fileName}`}
-                          onPress={() => void Linking.openURL(fileUrl).catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "The file could not be opened."))}
+                          onPress={() => {
+                            void resolveNativeChatMediaUrl(
+                              fileUrl,
+                              item.id,
+                              userId ?? "",
+                            ).then((uri) => Linking.openURL(uri)).catch((cause: unknown) => {
+                              setError(getNativeErrorMessage(cause));
+                            });
+                          }}
                           style={[
                             styles.fileAttachment,
                             mine && styles.mineFileAttachment,
@@ -1145,11 +1307,19 @@ export default function NativeChatScreen() {
                 );
               }}
               ListEmptyComponent={
+                initialLoadError && messages.length === 0 ? (
+                  <View style={styles.empty}>
+                    <Text style={[styles.emptyEmoji]}>💬</Text>
+                    <Text style={[styles.emptyTitle, primaryText]}>Conversation history unavailable offline</Text>
+                    <Text style={[styles.emptyCopy, mutedText]}>Messages that haven’t been downloaded to this device can’t be shown offline.</Text>
+                  </View>
+                ) : (
                 <View style={styles.empty}>
                   <Text style={[styles.emptyEmoji]}>💬</Text>
                   <Text style={[styles.emptyTitle, primaryText]}>Start the conversation</Text>
                   <Text style={[styles.emptyCopy, mutedText]}>Send a message to {recipient?.username ?? "your friend"}.</Text>
                 </View>
+                )
               }
               ListHeaderComponent={hasOlderMessages ? (
                 <Pressable
@@ -1603,12 +1773,21 @@ export default function NativeChatScreen() {
             style={StyleSheet.absoluteFill}
           />
           {imageViewer ? (
-            <Image
-              pointerEvents="none"
-              resizeMode="contain"
-              source={{ uri: imageViewer }}
-              style={StyleSheet.absoluteFill}
-            />
+            <NativeResolvedChatMedia
+              messageId={imageViewer.messageId}
+              onError={reportPrivateMediaError}
+              reference={imageViewer.reference}
+              userId={userId ?? ""}
+            >
+              {(uri) => uri ? (
+                <Image
+                  pointerEvents="none"
+                  resizeMode="contain"
+                  source={{ uri }}
+                  style={StyleSheet.absoluteFill}
+                />
+              ) : null}
+            </NativeResolvedChatMedia>
           ) : null}
           <Pressable
             accessibilityLabel="Close image viewer"

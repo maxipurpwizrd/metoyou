@@ -19,12 +19,15 @@ import { LinearGradient } from "expo-linear-gradient";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { MessageCircle } from "lucide-react-native";
+import { profileShareUrl } from "../lib/deepLinks";
 import { nativeSupabase } from "../lib/supabase";
 import {
   fetchNativeFollowInfo,
-  fetchNativeProfileById,
-  fetchNativeProfileByUsername,
+  getMyNativeProfile,
+  getNativePublicProfileByUsername,
   fetchNativeProfilePosts,
+  updateMyNativeProfile,
+  type NativePublicProfile,
   setNativeFollow,
   type NativeProfile,
 } from "../lib/profile";
@@ -32,11 +35,13 @@ import {
   nativeChatConversationQueryKey,
   nativeFollowInfoQueryKey,
   nativeMessageThreadsQueryKey,
+  nativePrivateProfileQueryKey,
   nativeProfilePostsQueryKey,
-  nativeProfileQueryKey,
+  nativePublicProfileQueryKey,
 } from "../lib/queryKeys";
 import { nativeSavedPostsCacheKey } from "../lib/nativeAccountStorage";
 import { NATIVE_OFFLINE_MESSAGE } from "../lib/networkStatus";
+import { getNativeErrorMessage } from "../lib/nativeErrorPresentation";
 import {
   blockNativeUser,
   deleteNativePost,
@@ -56,9 +61,11 @@ import NativePostCard from "./NativePostCard";
 import NativeSkeleton from "./NativeSkeleton";
 import { NativeProfilePostsSkeleton, NativeProfileSkeleton } from "./NativeScreenSkeletons";
 import NativeVibesProProfile from "./NativeVibesProProfile";
+import { deleteNativeR2Media, uploadNativeR2Media } from "../lib/r2MediaUpload";
+import NativeErrorNotice from "./NativeErrorNotice";
 
-function isVibesPro(profile: NativeProfile | null) {
-  return Boolean(profile?.is_vibes_pro ?? profile?.is_vibespro ?? profile?.vibes_pro);
+function isVibesPro(profile: NativeProfile | null): profile is NativePublicProfile {
+  return Boolean(profile && "vibes_pro" in profile && profile.vibes_pro);
 }
 
 function decodeBase64(value: string) {
@@ -121,13 +128,14 @@ export default function NativeProfileScreen() {
     : "";
   const viewingSelf = !routeUsername || routeUsername.toLowerCase() === "me" ||
     routeUsername.toLowerCase() === ownUsername.toLowerCase();
-  const profileKey = viewingSelf ? "self" : `username:${routeUsername}`;
-  const profileQueryKey = nativeProfileQueryKey(cacheOwnerId ?? "", profileKey);
-  const profileQuery = useQuery({
+  const profileQueryKey = viewingSelf
+    ? nativePrivateProfileQueryKey(cacheOwnerId ?? "")
+    : nativePublicProfileQueryKey(cacheOwnerId ?? "", routeUsername ?? "");
+  const profileQuery = useQuery<NativeProfile | null>({
     queryKey: profileQueryKey,
-    queryFn: () => viewingSelf
-      ? fetchNativeProfileById(viewerId!)
-      : fetchNativeProfileByUsername(routeUsername!),
+    queryFn: async (): Promise<NativeProfile | null> => viewingSelf
+      ? await getMyNativeProfile()
+      : await getNativePublicProfileByUsername(routeUsername!),
     enabled: Boolean(viewerId),
     staleTime: 60_000,
   });
@@ -163,15 +171,16 @@ export default function NativeProfileScreen() {
   const loading = profileQuery.isPending && !profile && status !== "offlineDeferred";
   const postsLoading = Boolean(profile && profilePostsQuery.isPending && !profilePostsQuery.data && status !== "offlineDeferred");
   const followInfoLoading = Boolean(profile && followInfoQuery.isPending && !followInfoQuery.data && status !== "offlineDeferred");
-  const error = profileQuery.isError && !profileQuery.data
-    ? profileQuery.error.message
+  const errorCause = profileQuery.isError && !profileQuery.data
+    ? profileQuery.error
     : status === "offlineDeferred" && !profile
-      ? NATIVE_OFFLINE_MESSAGE
+      ? new Error(NATIVE_OFFLINE_MESSAGE)
     : profilePostsQuery.isError && !profilePostsQuery.data
-      ? profilePostsQuery.error.message
+      ? profilePostsQuery.error
       : followInfoQuery.isError && !followInfoQuery.data
-        ? followInfoQuery.error.message
+        ? followInfoQuery.error
         : null;
+  const error = errorCause ? getNativeErrorMessage(errorCause) : null;
   const updateProfileCache = useCallback((next: NativeProfile) => {
     queryClient.setQueryData<NativeProfile | null>(profileQueryKey, next);
   }, [profileQueryKey, queryClient]);
@@ -225,7 +234,7 @@ export default function NativeProfileScreen() {
         }
       })
       .catch((cause: unknown) => {
-        Alert.alert("Saved posts unavailable", cause instanceof Error ? cause.message : "Could not read saved posts.");
+        Alert.alert("Saved posts unavailable", getNativeErrorMessage(cause));
       });
     return () => {
       active = false;
@@ -259,7 +268,7 @@ export default function NativeProfileScreen() {
         queryClient.invalidateQueries({ queryKey: nativeChatConversationQueryKey(viewerId, profile.id), exact: true }),
       ]);
     } catch (cause) {
-      Alert.alert("Could not update following", cause instanceof Error ? cause.message : "Please try again.");
+      Alert.alert("Could not update following", getNativeErrorMessage(cause));
     } finally {
       setFollowLoading(false);
       setUnfollowConfirmation(false);
@@ -277,15 +286,11 @@ export default function NativeProfileScreen() {
     setSavingEdit(true);
     try {
       const nextInterests = editInterests.split(",").map((interest) => interest.trim()).filter(Boolean);
-      const { error: updateError } = await nativeSupabase
-        .from("profiles")
-        .update({ bio: editBio.trim(), interests: nextInterests })
-        .eq("id", profile.id);
-      if (updateError) throw updateError;
+      await updateMyNativeProfile({ bio: editBio.trim(), interests: nextInterests });
       updateProfileCache({ ...profile, bio: editBio.trim(), interests: nextInterests });
       setEditOpen(false);
     } catch (cause) {
-      Alert.alert("Could not save profile", cause instanceof Error ? cause.message : "Please try again.");
+      Alert.alert("Could not save profile", getNativeErrorMessage(cause));
     } finally {
       setSavingEdit(false);
     }
@@ -310,23 +315,27 @@ export default function NativeProfileScreen() {
       const image = result.assets[0];
       if (!image.base64) throw new Error("The selected image could not be read.");
       setPhotoLoading(true);
-      const extension = image.mimeType?.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "jpg";
-      const path = `${profile.id}/${Date.now()}-${Math.random().toString(36).slice(2)}.${extension}`;
-      const storage = nativeSupabase.storage.from("profile-pictures");
-      const { error: uploadError } = await storage.upload(path, decodeBase64(image.base64), {
+      const url = await uploadNativeR2Media({
+        category: "profile-image",
         contentType: image.mimeType ?? "image/jpeg",
-        upsert: false,
+        base64: image.base64,
       });
-      if (uploadError) throw uploadError;
-      const url = storage.getPublicUrl(path).data.publicUrl;
       const update = vibesPro
         ? { profile_pic: url, vibes_pro_portrait: url }
         : { profile_pic: url };
-      const { error: profileError } = await nativeSupabase.from("profiles").update(update).eq("id", profile.id);
-      if (profileError) throw profileError;
-      updateProfileCache({ ...profile, ...update });
+      try {
+        await updateMyNativeProfile(update);
+        updateProfileCache({ ...profile, ...update });
+      } catch (cause) {
+        try {
+          await deleteNativeR2Media(url);
+        } catch (cleanupCause) {
+          console.warn("Could not clean up a profile upload after profile update failed.", cleanupCause);
+        }
+        throw cause;
+      }
     } catch (cause) {
-      Alert.alert("Could not update profile picture", cause instanceof Error ? cause.message : "Please try again.");
+      Alert.alert("Could not update profile picture", getNativeErrorMessage(cause));
     } finally {
       setPhotoLoading(false);
     }
@@ -335,12 +344,14 @@ export default function NativeProfileScreen() {
   const shareProfile = async () => {
     if (!profile) return;
     try {
+      const url = profileShareUrl(profile.username);
       await Share.share({
         title: `${profile.username}'s profile`,
-        message: `Check out @${profile.username} on MeToYou.`,
+        message: `Check out @${profile.username} on MeToYou.\n\n${url}`,
+        url,
       });
     } catch (cause) {
-      Alert.alert("Could not share profile", cause instanceof Error ? cause.message : "Please try again.");
+      Alert.alert("Could not share profile", getNativeErrorMessage(cause));
     }
   };
 
@@ -450,7 +461,20 @@ export default function NativeProfileScreen() {
             <Text style={[styles.backText, isBlueSky && styles.blueSkyText, { color: colors.text }]}>‹</Text>
           </Pressable>
           <Text style={[styles.headerTitle, vibesPro && !isLiquidGlass && styles.goldText, isBlueSky && styles.blueSkyText, { color: colors.text }]}>Profile</Text>
-          <View style={styles.headerSpacer} />
+          {viewerId && viewingSelf ? (
+            <Pressable
+              accessibilityLabel="Open settings"
+              accessibilityRole="button"
+              onPress={() => router.push("/(app)/settings")}
+              style={({ pressed }) => [
+                styles.headerButton,
+                { backgroundColor: colors.control, borderColor: colors.border },
+                pressed && isLiquidGlass && NATIVE_LIQUID_GLASS_PRESSED,
+              ]}
+            >
+              <Text style={[styles.backText, { color: colors.text }]}>⚙</Text>
+            </Pressable>
+          ) : <View style={styles.headerSpacer} />}
         </NativeGlassSurface>
 
         {loading || ownEntitlementLoading ? (
@@ -461,32 +485,15 @@ export default function NativeProfileScreen() {
             <NativeProfileSkeleton />
           </ScrollView>
         ) : ownEntitlementError ? (
-          <View style={styles.center}>
-            <Text style={[styles.error, { color: colors.text }]}>VibesPro status could not be checked: {entitlement.error.message}</Text>
-            <Pressable onPress={() => void refreshEntitlement()} style={[styles.primaryButton, { backgroundColor: colors.accent }]}>
-              <Text style={[styles.primaryButtonText, { color: colors.accentText }]}>Retry account status</Text>
-            </Pressable>
-          </View>
+          <NativeErrorNotice error={entitlement.error} onRetry={() => void refreshEntitlement()} />
         ) : error && !profile ? (
-          <View style={styles.center}>
-            <Text style={[styles.error, { color: colors.text }]}>{error}</Text>
-            <Pressable onPress={() => void refreshProfile()} style={[styles.primaryButton, { backgroundColor: colors.accent }]}>
-              <Text style={[styles.primaryButtonText, { color: colors.accentText }]}>Try again</Text>
-            </Pressable>
-          </View>
+          <NativeErrorNotice error={errorCause} onRetry={() => void refreshProfile()} />
         ) : profile ? (
           <ScrollView
             contentContainerStyle={[styles.content, { paddingBottom: Math.max(insets.bottom, 20) + 100 }]}
             showsVerticalScrollIndicator={false}
           >
-            {error ? (
-              <View style={styles.center}>
-                <Text style={[styles.error, { color: colors.text }]}>{error}</Text>
-                <Pressable onPress={() => void refreshProfile()} style={[styles.primaryButton, { backgroundColor: colors.accent }]}>
-                  <Text style={[styles.primaryButtonText, { color: colors.accentText }]}>Retry</Text>
-                </Pressable>
-              </View>
-            ) : null}
+            {error ? <NativeErrorNotice compact error={errorCause} onRetry={() => void refreshProfile()} /> : null}
             <NativeGlassSurface
               enabled={isLiquidGlass}
               gradientColors={isLiquidGlass
@@ -521,21 +528,6 @@ export default function NativeProfileScreen() {
                     ))}
                   </View>
                 </Pressable>
-                {isOwnProfile ? (
-                  <Pressable
-                    accessibilityLabel="Open settings"
-                    accessibilityRole="button"
-                    onPress={() => router.push("/(app)/settings")}
-                    style={({ pressed }) => [
-                      styles.settingsButton,
-                      { backgroundColor: colors.control, borderColor: colors.border },
-                      pressed && isLiquidGlass && NATIVE_LIQUID_GLASS_PRESSED,
-                    ]}
-                  >
-                    <Text style={[styles.settingsIcon, { color: colors.text }]}>⚙</Text>
-                    <Text style={[styles.settingsButtonText, { color: colors.text }]}>Settings</Text>
-                  </Pressable>
-                ) : null}
               </View>
               <Pressable
                 accessibilityLabel={isOwnProfile ? "Change profile picture" : `${profile.username}'s profile picture`}
@@ -577,7 +569,7 @@ export default function NativeProfileScreen() {
                   👑 VibesPro
                 </Text>
               ) : null}
-              {profile.email && isOwnProfile ? <Text style={[styles.email, vibesPro && styles.premiumSubtext, { color: colors.muted }]}>{profile.email}</Text> : null}
+              {"email" in profile && profile.email && isOwnProfile ? <Text style={[styles.email, vibesPro && styles.premiumSubtext, { color: colors.muted }]}>{profile.email}</Text> : null}
               {bio ? <Text style={[styles.bio, vibesPro && styles.premiumText, isBlueSky && styles.blueSkyText, { color: colors.text }]}>{bio}</Text> : null}
               {interests.length ? (
                 <View style={styles.interests}>

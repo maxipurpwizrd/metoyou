@@ -30,6 +30,7 @@ import { nativeCommentLikesCacheKey } from "../lib/nativeAccountStorage";
 import { useNativeAuth } from "../contexts/NativeAuthProvider";
 import { NATIVE_THEME_COLORS, useNativeTheme } from "../contexts/NativeThemeProvider";
 import { uploadNativeCommentAudio } from "../lib/posts";
+import { getNativePublicProfilesByIds } from "../lib/profile";
 import NativeBlurBackdrop from "./NativeBlurBackdrop";
 import NativeConfirmDialog from "./NativeConfirmDialog";
 import NativeGlassSurface, { NATIVE_LIQUID_GLASS_POPUP_SURFACE, NATIVE_LIQUID_GLASS_PRESSED } from "./NativeGlassSurface";
@@ -42,6 +43,17 @@ type NativeComment = {
   created_at: string;
   profiles?: { username?: string | null; profile_pic?: string | null } | null;
 };
+
+async function hydrateCommentAuthors(rows: Array<Omit<NativeComment, "profiles">>): Promise<NativeComment[]> {
+  const profiles = await getNativePublicProfilesByIds(rows.map((row) => row.author_id));
+  return rows.map((row) => {
+    const profile = profiles.get(row.author_id);
+    return {
+      ...row,
+      profiles: profile ? { username: profile.username, profile_pic: profile.profile_pic } : null,
+    };
+  });
+}
 
 type CommentLike = { liked: boolean; likes: number };
 type CommentLikeState = Record<string, CommentLike>;
@@ -111,14 +123,14 @@ export default function NativeCommentsSheet({
       const [{ data, error: queryError }, { data: authData, error: authError }] = await Promise.all([
         nativeSupabase
           .from("comments")
-          .select("id, post_id, author_id, text, voice_url, created_at, profiles!comments_author_id_fkey(username, profile_pic)")
+          .select("id, post_id, author_id, text, voice_url, created_at")
           .eq("post_id", postId)
           .order("created_at", { ascending: true }),
         nativeSupabase.auth.getUser(),
       ]);
       if (queryError) throw queryError;
       if (authError) throw authError;
-      const rows = (data ?? []) as NativeComment[];
+      const rows = await hydrateCommentAuthors((data ?? []) as Array<Omit<NativeComment, "profiles">>);
       setComments(rows);
       setUserId(authData.user?.id ?? null);
       onCountChangeRef.current(rows.length);
@@ -248,10 +260,11 @@ export default function NativeCommentsSheet({
           voice_url: voiceUrl,
           created_at: new Date().toISOString(),
         })
-        .select("id, post_id, author_id, text, voice_url, created_at, profiles!comments_author_id_fkey(username, profile_pic)")
+        .select("id, post_id, author_id, text, voice_url, created_at")
         .single();
       if (insertError) throw insertError;
-      const nextComments = [...comments, data as NativeComment];
+      const [createdComment] = await hydrateCommentAuthors([data as Omit<NativeComment, "profiles">]);
+      const nextComments = [...comments, createdComment];
       setComments(nextComments);
       setText("");
       setVoiceBase64(null);

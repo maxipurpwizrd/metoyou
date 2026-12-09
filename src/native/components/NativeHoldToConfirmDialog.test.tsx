@@ -1,6 +1,11 @@
 import type { ReactNode } from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  dismissNativeOfflineActionPrompt,
+  setNativeConnectivityOffline,
+  subscribeToNativeOfflineActionAttempt,
+} from "../lib/networkStatus";
 import NativeHoldToConfirmDialog from "./NativeHoldToConfirmDialog";
 
 vi.mock("react-native", async () => {
@@ -63,11 +68,15 @@ vi.mock("react-native-svg", async () => {
 vi.mock("./NativeBlurBackdrop", () => ({ default: () => null }));
 
 describe("NativeHoldToConfirmDialog", () => {
+  beforeEach(() => {
+    setNativeConnectivityOffline(false, true, true);
+  });
+
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it("shows each scan phase and confirms only after five seconds", () => {
+  it("shows each scan phase and confirms only after five seconds", async () => {
     vi.useFakeTimers();
     const onConfirm = vi.fn();
     render(
@@ -79,7 +88,10 @@ describe("NativeHoldToConfirmDialog", () => {
     );
     const scanner = screen.getByRole("button", { name: "Fingerprint scanner. Hold here to confirm." });
 
-    fireEvent.mouseDown(scanner);
+    await act(async () => {
+      fireEvent.mouseDown(scanner);
+      await Promise.resolve();
+    });
     expect(screen.getByText("Processing")).toBeTruthy();
     act(() => vi.advanceTimersByTime(1_000));
     expect(screen.getByText("Initializing")).toBeTruthy();
@@ -93,7 +105,7 @@ describe("NativeHoldToConfirmDialog", () => {
     expect(onConfirm).toHaveBeenCalledTimes(1);
   });
 
-  it("cancels the scan on early release and closes when tapped outside", () => {
+  it("cancels the scan on early release and closes when tapped outside", async () => {
     vi.useFakeTimers();
     const onCancel = vi.fn();
     const onConfirm = vi.fn();
@@ -106,7 +118,10 @@ describe("NativeHoldToConfirmDialog", () => {
     );
     const scanner = screen.getByRole("button", { name: "Fingerprint scanner. Hold here to confirm." });
 
-    fireEvent.mouseDown(scanner);
+    await act(async () => {
+      fireEvent.mouseDown(scanner);
+      await Promise.resolve();
+    });
     act(() => vi.advanceTimersByTime(4_999));
     fireEvent.mouseUp(scanner);
     act(() => vi.advanceTimersByTime(100));
@@ -114,5 +129,41 @@ describe("NativeHoldToConfirmDialog", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel confirmation" }));
     expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not start the scanner and prompts immediately when offline", async () => {
+    setNativeConnectivityOffline(true, false, false);
+    const showOfflinePrompt = vi.fn();
+    const unsubscribe = subscribeToNativeOfflineActionAttempt(showOfflinePrompt);
+    const onCancel = vi.fn();
+    const onConfirm = vi.fn();
+
+    try {
+      render(
+        <NativeHoldToConfirmDialog
+          onCancel={onCancel}
+          onConfirm={onConfirm}
+          visible
+        />,
+      );
+      const scanner = screen.getByRole("button", { name: "Fingerprint scanner. Hold here to confirm." });
+
+      await act(async () => {
+        fireEvent.mouseDown(scanner);
+        await Promise.resolve();
+      });
+
+      expect(showOfflinePrompt).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText("Processing")).toBeNull();
+      expect(onConfirm).not.toHaveBeenCalled();
+      expect(onCancel).not.toHaveBeenCalled();
+
+      dismissNativeOfflineActionPrompt();
+      expect(onCancel).toHaveBeenCalledTimes(1);
+    } finally {
+      dismissNativeOfflineActionPrompt();
+      unsubscribe();
+      setNativeConnectivityOffline(false, true, true);
+    }
   });
 });

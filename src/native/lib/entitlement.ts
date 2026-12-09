@@ -1,7 +1,9 @@
-export type NativeVibesProEntitlement = {
+export type NativeEntitlements = {
   isVibesPro: boolean;
   expiresAt: string | null;
 };
+
+export type NativeVibesProEntitlement = NativeEntitlements;
 
 export type NativeEntitlementState =
   | {
@@ -40,21 +42,25 @@ export type NativeEntitlementState =
       error: Error | null;
     };
 
-export function normalizeNativeVibesProEntitlement(profile: {
-  is_vibes_pro?: boolean | null;
-  is_vibespro?: boolean | null;
-  vibes_pro?: boolean | null;
-  vibes_pro_until?: string | null;
-}): NativeVibesProEntitlement {
+export function normalizeNativeVibesProEntitlement(
+  profile: {
+    is_vibes_pro?: boolean | null;
+    vibes_pro_until?: string | null;
+  },
+  now = Date.now(),
+): NativeEntitlements {
+  const expiresAt = profile.vibes_pro_until ?? null;
+  const expiryTime = expiresAt === null ? null : Date.parse(expiresAt);
   return {
-    isVibesPro: (profile.is_vibes_pro ?? profile.is_vibespro ?? profile.vibes_pro) === true,
-    expiresAt: profile.vibes_pro_until ?? null,
+    isVibesPro: profile.is_vibes_pro === true &&
+      (expiryTime === null || (Number.isFinite(expiryTime) && expiryTime > now)),
+    expiresAt,
   };
 }
 
 export function createNativeEntitlementState(
   userId: string | null,
-  data: NativeVibesProEntitlement | undefined,
+  data: NativeEntitlements | undefined,
   error: Error | null,
 ): NativeEntitlementState {
   if (!userId) {

@@ -1,3 +1,6 @@
+import { getNativeErrorMessage as presentNativeErrorMessage } from "./nativeErrorPresentation";
+import { probeNativeInternetReachability } from "./nativeInternetProbe";
+
 export type NativeNetworkStatus = {
   isOffline: boolean;
   isConnectivityOffline: boolean;
@@ -9,14 +12,22 @@ export const NATIVE_OFFLINE_MESSAGE = "Oops, you're not connected to the interne
 
 type NetworkStatusListener = (status: NativeNetworkStatus) => void;
 type AuthRejectionListener = () => void;
+type OfflineActionAttemptListener = () => void;
 
+const INTERNET_PROBE_CACHE_MS = 1_000;
 let connectivityOffline = false;
 let hasRequestFailure = false;
 let connectivityKnown = false;
+let internetReachable: boolean | null = null;
+let lastProbeResult: boolean | null = null;
+let lastProbeAt = 0;
 let protectedRequestsAllowed = false;
 let protectedRequestsDeferred = false;
+let internetProbePromise: Promise<boolean> | null = null;
 const listeners = new Set<NetworkStatusListener>();
 const authRejectionListeners = new Set<AuthRejectionListener>();
+const offlineActionAttemptListeners = new Set<OfflineActionAttemptListener>();
+const offlineActionDismissCallbacks = new Set<() => void>();
 
 function getStatus(): NativeNetworkStatus {
   return {
@@ -50,6 +61,60 @@ export function subscribeToNativeAuthRejection(listener: AuthRejectionListener) 
   };
 }
 
+export function subscribeToNativeOfflineActionAttempt(listener: OfflineActionAttemptListener) {
+  offlineActionAttemptListeners.add(listener);
+  return () => {
+    offlineActionAttemptListeners.delete(listener);
+  };
+}
+
+function notifyOfflineActionAttempt(onOfflinePromptDismiss?: () => void) {
+  if (onOfflinePromptDismiss) offlineActionDismissCallbacks.add(onOfflinePromptDismiss);
+  for (const listener of offlineActionAttemptListeners) listener();
+}
+
+export async function requireNativeConnectionForAction(
+  onOfflinePromptDismiss?: () => void,
+  probe: () => Promise<boolean> = probeNativeInternetReachability,
+) {
+  if (internetReachable === false || connectivityOffline && !hasRequestFailure) {
+    notifyOfflineActionAttempt(onOfflinePromptDismiss);
+    return false;
+  }
+  if (internetReachable === true && !hasRequestFailure) return true;
+  if (lastProbeResult !== null && Date.now() - lastProbeAt < INTERNET_PROBE_CACHE_MS) {
+    if (!lastProbeResult) notifyOfflineActionAttempt(onOfflinePromptDismiss);
+    return lastProbeResult;
+  }
+
+  let reachable: boolean;
+  try {
+    if (!internetProbePromise) {
+      internetProbePromise = probe().finally(() => {
+        internetProbePromise = null;
+      });
+    }
+    reachable = await internetProbePromise;
+  } catch (cause) {
+    console.warn("Could not verify internet reachability before the action.", cause);
+    reachable = false;
+  }
+
+  lastProbeResult = reachable;
+  lastProbeAt = Date.now();
+  connectivityKnown = true;
+  connectivityOffline = !reachable;
+  hasRequestFailure = !reachable;
+  publishStatus();
+  if (!reachable) notifyOfflineActionAttempt(onOfflinePromptDismiss);
+  return reachable;
+}
+
+export function dismissNativeOfflineActionPrompt() {
+  for (const callback of offlineActionDismissCallbacks) callback();
+  offlineActionDismissCallbacks.clear();
+}
+
 export function reportNativeAuthRejection() {
   for (const listener of authRejectionListeners) listener();
 }
@@ -69,12 +134,15 @@ export function areNativeProtectedRequestsDeferred() {
 
 export function setNativeConnectivityOffline(
   isOffline: boolean,
-  internetReachable: boolean | null,
+  reportedInternetReachable: boolean | null,
   isConnected: boolean | null = null,
 ) {
-  if (isOffline || internetReachable !== null || isConnected === true) connectivityKnown = true;
+  if (isOffline || reportedInternetReachable !== null || isConnected === true) connectivityKnown = true;
   connectivityOffline = isOffline;
-  if (internetReachable === true || (!isOffline && isConnected === true)) hasRequestFailure = false;
+  internetReachable = reportedInternetReachable;
+  lastProbeResult = null;
+  lastProbeAt = 0;
+  if (reportedInternetReachable === true) hasRequestFailure = false;
   publishStatus();
 }
 
@@ -82,13 +150,11 @@ export function isNativeNetworkRequestError(cause: unknown): cause is Error {
   if (!(cause instanceof Error) || cause.name === "AbortError") return false;
   if (cause.name === "AuthRetryableFetchError") return true;
   if (cause.message.includes(NATIVE_OFFLINE_MESSAGE)) return true;
-  return /network request failed|failed to fetch|network error|connection (?:failed|lost|reset|refused)|timed? out|offline/i.test(cause.message);
+  return /unknownhostexception|unable to resolve host|name or service not known|enotfound|eai_again|network request failed|failed to fetch|fetch failed|network error|connection (?:failed|lost|reset|refused)|timed? out|offline|dns/i.test(cause.message);
 }
 
-export function getNativeErrorMessage(cause: unknown, fallback: string) {
-  if (isNativeNetworkRequestError(cause)) return NATIVE_OFFLINE_MESSAGE;
-  if (cause instanceof Error) return cause.message;
-  return fallback;
+export function getNativeErrorMessage(cause: unknown, _fallback: string) {
+  return presentNativeErrorMessage(cause);
 }
 
 export function reportNativeNetworkRequestFailure(cause: unknown) {

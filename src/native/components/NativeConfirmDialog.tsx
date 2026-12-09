@@ -11,6 +11,7 @@ import NativeBlurBackdrop from "./NativeBlurBackdrop";
 import { NATIVE_THEME_COLORS, useNativeTheme } from "../contexts/NativeThemeProvider";
 import NativeGlassSurface, { NATIVE_LIQUID_GLASS_POPUP_SURFACE, NATIVE_LIQUID_GLASS_PRESSED } from "./NativeGlassSurface";
 import NativeHoldToConfirmDialog from "./NativeHoldToConfirmDialog";
+import { requireNativeConnectionForAction } from "../lib/networkStatus";
 
 type Props = {
   visible: boolean;
@@ -49,6 +50,10 @@ export default function NativeConfirmDialog({
     setBusy(true);
     setError(null);
     try {
+      if (!await requireNativeConnectionForAction()) {
+        onCancel();
+        return;
+      }
       await onConfirm();
       onCancel();
     } catch (cause) {

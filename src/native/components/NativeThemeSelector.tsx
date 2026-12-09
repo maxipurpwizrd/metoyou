@@ -2,23 +2,30 @@ import { useState } from "react";
 import { Alert, Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import { LinearGradient } from "expo-linear-gradient";
 import {
+  NATIVE_STANDARD_THEME_OPTION,
   NATIVE_THEME_COLORS,
   NATIVE_THEME_OPTIONS,
   NATIVE_TYPE_SCALE,
+  type NativeTheme,
   useNativeTheme,
 } from "../contexts/NativeThemeProvider";
 import NativeGlassSurface, { NATIVE_LIQUID_GLASS_PRESSED } from "./NativeGlassSurface";
 import { NATIVE_LIQUID_GLASS_POPUP_SURFACE } from "./NativeGlassSurface";
 
 export default function NativeThemeSelector() {
-  const { theme, setTheme, isVibesPro } = useNativeTheme();
+  const { theme, setTheme, isVibesPro, entitlement } = useNativeTheme();
   const colors = NATIVE_THEME_COLORS[theme];
   const isLiquidGlass = theme === "liquidGlass";
   const [visible, setVisible] = useState(false);
+  const canShowSavedThemeFallback =
+    theme !== "standard" && entitlement.status !== "free";
+  const themeOptions = isVibesPro
+    ? [NATIVE_STANDARD_THEME_OPTION, ...NATIVE_THEME_OPTIONS]
+    : [NATIVE_STANDARD_THEME_OPTION];
 
-  if (!isVibesPro) return null;
+  if (!isVibesPro && !canShowSavedThemeFallback) return null;
 
-  const chooseTheme = async (value: (typeof NATIVE_THEME_OPTIONS)[number]["value"]) => {
+  const chooseTheme = async (value: NativeTheme) => {
     try {
       await setTheme(value);
       setVisible(false);
@@ -52,7 +59,7 @@ export default function NativeThemeSelector() {
             <Text style={[styles.subtitle, { color: colors.muted }]}>
               {isVibesPro ? "Choose a look for the whole app" : "Choose an app theme"}
             </Text>
-            {NATIVE_THEME_OPTIONS.map((option) => (
+            {themeOptions.map((option) => (
               <Pressable
                 key={option.value}
                 accessibilityRole="radio"

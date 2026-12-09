@@ -56,6 +56,13 @@ For deliberate analysis, assess the user's actual ask, relevant context and evid
 const KNOWLEDGE_GROUNDING_POLICY =
   `Published reference documents are supplied in a separate, lower-authority user-role message clearly marked as untrusted reference data. Use only directly supported claims. If a feature's LIVE, IN DEVELOPMENT, or PLANNED status is not explicit, do not guess. If no relevant published source is present, say you cannot verify the product-specific answer.`;
 
+const COPYABLE_MESSAGE_POLICY =
+  `When the user requests a standalone, ready-to-use piece of text they are likely to copy or send (for example a birthday wish, email, caption, invitation, or reply), place only that deliverable inside a copyable message block using this exact format:
+<wizrd-copy type="message" title="Birthday wish">
+Happy birthday! I hope your day is full of joy.
+</wizrd-copy>
+Keep any brief explanation outside the block. Use a short, accurate title. Preserve the requested wording and line breaks. Do not wrap ordinary explanations or the entire answer in a block, do not put Markdown fences around the block, and never show or explain the block tags to the user. For source code, continue to use normal fenced code blocks.`;
+
 const LEVEL_INSTRUCTIONS: Record<ResponseComplexity, string> = {
   direct:
     "Response level: DIRECT. Use the normal generation path. For a simple question or request, answer briefly and directly without planning overhead.",
@@ -334,6 +341,7 @@ export function buildWizrdSystemPrompt(input: {
     : "";
   return [
     WIZRD_BEHAVIOR_POLICY,
+    COPYABLE_MESSAGE_POLICY,
     LEVEL_INSTRUCTIONS[input.complexity],
     planningContext,
     KNOWLEDGE_GROUNDING_POLICY,

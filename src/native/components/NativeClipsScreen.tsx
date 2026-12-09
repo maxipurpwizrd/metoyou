@@ -23,6 +23,15 @@ import { useNativeEntitlement } from "../contexts/NativeEntitlementProvider";
 import { useNativeMusic } from "../contexts/NativeMusicProvider";
 import { NATIVE_THEME_COLORS, useNativeTheme } from "../contexts/NativeThemeProvider";
 import {
+  cancelNativeClipUpload,
+  dismissNativeClipUpload,
+  getNativeClipUploadJobs,
+  getNativeClipUploadManagerError,
+  retryNativeClipUpload,
+  subscribeNativeClipUploadJobs,
+  type NativeClipUploadJob,
+} from "../lib/clipUploadManager";
+import {
   fetchNativeClipById,
   fetchNativeClipsPage,
   hydrateNativeClipLikes,
@@ -36,6 +45,8 @@ import {
   reportNativePost,
   toggleNativePostLike,
 } from "../lib/posts";
+import { clipShareUrl } from "../lib/deepLinks";
+import { getNativeErrorMessage, getNativeErrorPresentation, reportNativeError } from "../lib/nativeErrorPresentation";
 import NativeBlurBackdrop, { NativeBlurTargetContext, type NativeBlurTargetRef } from "./NativeBlurBackdrop";
 import NativeClipCard from "./NativeClipCard";
 import NativeCommentsSheet from "./NativeCommentsSheet";
@@ -43,6 +54,7 @@ import NativeClipShareButton from "./NativeClipShareButton";
 import NativeConfirmDialog from "./NativeConfirmDialog";
 import { NativeVerticalMediaSkeleton } from "./NativeScreenSkeletons";
 import NativeSurfaceDock, { NATIVE_SURFACE_DOCK_HEIGHT, useNativeSurfaceDockVisibility } from "./NativeSurfaceDock";
+import NativeErrorNotice from "./NativeErrorNotice";
 
 const REPORT_REASONS = [
   "Bullying or abuse",
@@ -85,7 +97,9 @@ export default function NativeClipsScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
-  const [feedError, setFeedError] = useState<string | null>(null);
+  const [feedError, setFeedError] = useState<unknown | null>(null);
+  const [feedErrorOperation, setFeedErrorOperation] = useState<"first" | "more" | "focused" | null>(null);
+  const [focusedRetryCount, setFocusedRetryCount] = useState(0);
   const isVibesPro = entitlement.status === "vibesPro";
   const [commentsClipId, setCommentsClipId] = useState<string | null>(
     () => requestedPostId && requestedShowComments ? requestedPostId : null,
@@ -96,6 +110,11 @@ export default function NativeClipsScreen() {
   const [reportBusy, setReportBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [blockedAuthorIds, setBlockedAuthorIds] = useState<Set<string>>(() => new Set());
+  const [uploadJobs, setUploadJobs] = useState<NativeClipUploadJob[]>(getNativeClipUploadJobs);
+  const [uploadManagerError, setUploadManagerError] = useState<string | null>(
+    getNativeClipUploadManagerError,
+  );
+  const completedJobIds = useRef(new Set<string>());
   const { visible: dockVisible, onScroll: handleDockScroll } = useNativeSurfaceDockVisibility();
 
   const loadFirstPage = useCallback(async (refresh = false) => {
@@ -106,6 +125,7 @@ export default function NativeClipsScreen() {
     setHasMore(true);
     setLoadingMore(false);
     setFeedError(null);
+    setFeedErrorOperation(null);
     setInitialLoading(!refresh);
     setRefreshing(refresh);
     try {
@@ -120,7 +140,9 @@ export default function NativeClipsScreen() {
       setHasMore(nextHasMore);
     } catch (cause) {
       if (requestGeneration.current === generation) {
-        setFeedError(cause instanceof Error ? cause.message : "Unable to load Clips right now.");
+        reportNativeError(cause);
+        setFeedError(cause);
+        setFeedErrorOperation("first");
       }
     } finally {
       if (requestGeneration.current === generation) {
@@ -129,6 +151,22 @@ export default function NativeClipsScreen() {
       }
     }
   }, [isVibesPro, requestedPostId, userId]);
+
+  useEffect(() => {
+    const refreshJobs = () => {
+      const currentJobs = getNativeClipUploadJobs();
+      setUploadJobs(currentJobs);
+      setUploadManagerError(getNativeClipUploadManagerError());
+      for (const job of currentJobs) {
+        if (job.status !== "completed" || completedJobIds.current.has(job.id)) continue;
+        completedJobIds.current.add(job.id);
+        void loadFirstPage(true);
+      }
+    };
+    const unsubscribe = subscribeNativeClipUploadJobs(refreshJobs);
+    refreshJobs();
+    return unsubscribe;
+  }, [loadFirstPage]);
 
   useEffect(() => {
     if (isVibesPro && !requestedPostId) void loadFirstPage();
@@ -163,7 +201,9 @@ export default function NativeClipsScreen() {
         if (requestedShowComments) setCommentsClipId(clip.id);
       } catch (cause) {
         if (active) {
-          setFeedError(cause instanceof Error ? cause.message : "Unable to load this Clip.");
+          reportNativeError(cause);
+          setFeedError(cause);
+          setFeedErrorOperation("focused");
         }
       } finally {
         if (active) setInitialLoading(false);
@@ -172,7 +212,7 @@ export default function NativeClipsScreen() {
     return () => {
       active = false;
     };
-  }, [requestedPostId, requestedShowComments, userId]);
+  }, [focusedRetryCount, requestedPostId, requestedShowComments, userId]);
 
   const loadMore = useCallback(async () => {
     if (!userId || !hasMoreRef.current || loadingMoreRef.current || clips.length === 0) return;
@@ -180,6 +220,7 @@ export default function NativeClipsScreen() {
     loadingMoreRef.current = true;
     setLoadingMore(true);
     setFeedError(null);
+    setFeedErrorOperation(null);
     try {
       const rows = await fetchNativeClipsPage(clips[clips.length - 1].created_at);
       if (requestGeneration.current !== generation) return;
@@ -193,7 +234,9 @@ export default function NativeClipsScreen() {
       hasMoreRef.current = nextHasMore;
       setHasMore(nextHasMore);
     } catch (cause) {
-      setFeedError(cause instanceof Error ? cause.message : "Unable to load more Clips.");
+      reportNativeError(cause);
+      setFeedError(cause);
+      setFeedErrorOperation("more");
     } finally {
       if (requestGeneration.current === generation) {
         loadingMoreRef.current = false;
@@ -201,6 +244,12 @@ export default function NativeClipsScreen() {
       }
     }
   }, [clips, userId]);
+
+  const retryFeedError = useCallback(() => {
+    if (feedErrorOperation === "focused") setFocusedRetryCount((count) => count + 1);
+    else if (feedErrorOperation === "more") void loadMore();
+    else void loadFirstPage(true);
+  }, [feedErrorOperation, loadFirstPage, loadMore]);
 
   const handleViewableItemsChanged = useRef(
     ({ viewableItems }: { viewableItems: (ListViewToken & { item: NativeClip })[] }) => {
@@ -229,7 +278,9 @@ export default function NativeClipsScreen() {
       updateClip(clip.id, { liked: result.liked, likes_count: result.likesCount });
     } catch (cause) {
       updateClip(clip.id, { liked: previousLiked, likes_count: previousLikesCount });
-      Alert.alert("Could not update like", cause instanceof Error ? cause.message : "Please try again.");
+      const presentation = getNativeErrorPresentation(cause);
+      reportNativeError(cause);
+      Alert.alert(presentation.title, presentation.message);
     } finally {
       likingClipIds.current.delete(clip.id);
     }
@@ -274,9 +325,11 @@ export default function NativeClipsScreen() {
   };
 
   const shareClip = async (clip: NativeClip) => {
+    const url = clipShareUrl(clip.id);
     await Share.share({
       title: `${clip.username}'s Clip`,
-      message: [clip.text, clip.video_url].filter(Boolean).join("\n\n"),
+      message: [clip.text, url].filter(Boolean).join("\n\n"),
+      url,
     });
   };
 
@@ -286,7 +339,7 @@ export default function NativeClipsScreen() {
       await action();
       setMenuClip(null);
     } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : "That action could not be completed.");
+      setActionError(getNativeErrorMessage(cause));
     }
   };
 
@@ -302,7 +355,7 @@ export default function NativeClipsScreen() {
       setReportClip(null);
       Alert.alert("Report sent", "Thanks for helping keep MeToYou safe.");
     } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : "The report could not be submitted.");
+      setActionError(getNativeErrorMessage(cause));
     } finally {
       setReportBusy(false);
     }
@@ -329,7 +382,7 @@ export default function NativeClipsScreen() {
         ) : entitlement.status === "error" ? (
           <View style={styles.center}>
             <Text style={styles.errorTitle}>Couldn’t check access</Text>
-            <Text style={styles.statusText}>{entitlement.error.message}</Text>
+            <Text style={styles.statusText}>{getNativeErrorMessage(entitlement.error)}</Text>
             <Pressable onPress={() => void refreshEntitlement()} style={styles.retryButton}>
               <Text style={styles.retryText}>Try again</Text>
             </Pressable>
@@ -348,6 +401,94 @@ export default function NativeClipsScreen() {
           </View>
         ) : (
           <>
+            <View pointerEvents="box-none" style={styles.uploadOverlay}>
+              {uploadManagerError ? (
+                <View accessibilityLiveRegion="polite" style={styles.uploadCard}>
+                  <Text style={styles.uploadError}>
+                    Clip upload recovery is unavailable: {getNativeErrorMessage(uploadManagerError)}
+                  </Text>
+                </View>
+              ) : null}
+              {uploadJobs.map((job) => {
+                const label = job.status === "failed"
+                  ? `Upload failed: ${job.error ? getNativeErrorMessage(job.error) : "Retry the Clip upload."}`
+                  : job.status === "canceled"
+                    ? "Upload canceled"
+                    : job.status === "completed"
+                      ? "Upload completed"
+                      : job.stage === "compressing"
+                        ? job.progress > 0
+                          ? `Compressing video… ${job.progress}%`
+                          : "Compressing video…"
+                        : job.stage === "uploading"
+                          ? `Uploading video… ${job.progress}%`
+                          : job.stage === "finalizing"
+                            ? "Finalizing video…"
+                            : job.stage === "publishing"
+                              ? "Publishing Clip…"
+                              : "Preparing video…";
+                return (
+                  <View
+                    accessibilityLiveRegion="polite"
+                    key={job.id}
+                    pointerEvents="auto"
+                    style={styles.uploadCard}
+                  >
+                    <Text numberOfLines={1} style={styles.uploadFileName}>{job.fileName ?? "Clip video"}</Text>
+                    <Text style={job.status === "failed" ? styles.uploadError : styles.uploadStatus}>{label}</Text>
+                    {job.stage === "uploading" || job.stage === "compressing" ? (
+                      <View style={styles.progressTrack}>
+                        <View style={[styles.progressFill, { width: `${Math.min(100, job.progress)}%` }]} />
+                      </View>
+                    ) : null}
+                    {job.status === "failed" ? (
+                      <View style={styles.uploadActions}>
+                        <Pressable
+                          onPress={() => void retryNativeClipUpload(job.id).catch((cause: unknown) =>
+                            Alert.alert(
+                              getNativeErrorPresentation(cause).title,
+                              getNativeErrorMessage(cause),
+                            ),
+                          )}
+                          style={styles.uploadAction}
+                        >
+                          <Text style={styles.uploadActionText}>Retry</Text>
+                        </Pressable>
+                        {!job.postWriteUncertain ? (
+                          <Pressable
+                            onPress={() => void cancelNativeClipUpload(job.id).catch((cause: unknown) =>
+                              Alert.alert(
+                                getNativeErrorPresentation(cause).title,
+                                getNativeErrorMessage(cause),
+                              ),
+                            )}
+                            style={styles.uploadAction}
+                          >
+                            <Text style={styles.uploadActionText}>Cancel</Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
+                    ) : job.status === "completed" || job.status === "canceled" ? (
+                      <Pressable onPress={() => void dismissNativeClipUpload(job.id)} style={styles.uploadAction}>
+                        <Text style={styles.uploadActionText}>Dismiss</Text>
+                      </Pressable>
+                    ) : job.status !== "publishing" && job.status !== "finalizing" ? (
+                      <Pressable
+                        onPress={() => void cancelNativeClipUpload(job.id).catch((cause: unknown) =>
+                          Alert.alert(
+                            getNativeErrorPresentation(cause).title,
+                            getNativeErrorMessage(cause),
+                          ),
+                        )}
+                        style={styles.uploadAction}
+                      >
+                        <Text style={styles.uploadActionText}>Cancel</Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
             <FlatList
               data={visibleClips}
               extraData={[activeClipId, commentsClipId, menuClip?.id, reportClip?.id, confirmation?.clip.id]}
@@ -404,11 +545,10 @@ export default function NativeClipsScreen() {
                   <NativeVerticalMediaSkeleton height={pageHeight} />
                 ) : feedError ? (
                   <View style={[styles.center, { height: pageHeight }]}>
-                    <Text style={styles.errorTitle}>Clips didn’t load</Text>
-                    <Text style={styles.statusText}>{feedError}</Text>
-                    <Pressable onPress={() => void loadFirstPage()} style={styles.retryButton}>
-                      <Text style={styles.retryText}>Try again</Text>
-                    </Pressable>
+                    <NativeErrorNotice
+                      error={feedError}
+                      onRetry={retryFeedError}
+                    />
                   </View>
                 ) : (
                   <View style={[styles.center, { height: pageHeight }]}>
@@ -425,10 +565,7 @@ export default function NativeClipsScreen() {
                     <Text style={styles.statusText}>Loading more Clips…</Text>
                   </View>
                 ) : feedError && visibleClips.length > 0 ? (
-                  <Pressable onPress={() => void loadMore()} style={styles.loadingFooter}>
-                    <Text style={styles.errorTitle}>{feedError}</Text>
-                    <Text style={styles.retryText}>Tap to retry</Text>
-                  </Pressable>
+                  <NativeErrorNotice compact error={feedError} onRetry={retryFeedError} />
                 ) : undefined
               }
             />
@@ -441,7 +578,7 @@ export default function NativeClipsScreen() {
                 <Text style={styles.kicker}>VIBESPRO</Text>
                 <Text style={[styles.title, darkTheme && styles.darkTitle, { color: colors.text }]}>Clips</Text>
               </View>
-              <NativeClipShareButton onPublished={() => void loadFirstPage(true)} />
+              <NativeClipShareButton />
             </View>
 
             {loadingMore ? (
@@ -619,6 +756,31 @@ const styles = StyleSheet.create({
   darkTitle: { color: "#fde68a" },
   headerSpinner: { position: "absolute", top: 59, right: 20, zIndex: 21 },
   loadingFooter: { alignItems: "center", gap: 8, padding: 20, backgroundColor: "#eff6ff" },
+  uploadOverlay: {
+    position: "absolute",
+    top: 60,
+    left: 0,
+    right: 0,
+    zIndex: 110,
+    elevation: 20,
+    gap: 6,
+  },
+  uploadCard: {
+    marginHorizontal: 16,
+    padding: 11,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.2)",
+    borderRadius: 13,
+    backgroundColor: "rgba(7,11,18,0.94)",
+  },
+  uploadFileName: { color: "#ffffff", fontSize: 11, fontWeight: "800" },
+  uploadStatus: { marginTop: 4, color: "#cbd5e1", fontSize: 11 },
+  uploadError: { color: "#fda4af", fontSize: 11 },
+  progressTrack: { height: 4, overflow: "hidden", marginTop: 7, borderRadius: 2, backgroundColor: "rgba(255,255,255,0.18)" },
+  progressFill: { height: 4, borderRadius: 2, backgroundColor: "#38bdf8" },
+  uploadActions: { flexDirection: "row", gap: 12, marginTop: 6 },
+  uploadAction: { alignSelf: "flex-start", marginTop: 6, paddingVertical: 2 },
+  uploadActionText: { color: "#7dd3fc", fontSize: 11, fontWeight: "800" },
   modalRoot: { ...StyleSheet.absoluteFill, zIndex: 100, alignItems: "center", justifyContent: "center", padding: 20 },
   actionMenu: {
     width: "100%",

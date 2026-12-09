@@ -38,6 +38,11 @@ import {
   nativeFeedQueryKey,
 } from "../lib/queryKeys";
 import { nativeSavedPostsCacheKey } from "../lib/nativeAccountStorage";
+import {
+  readNativeDevicePreference,
+  removeNativeDevicePreference,
+  writeNativeDevicePreference,
+} from "../lib/nativeDevicePreferences";
 import { NATIVE_OFFLINE_MESSAGE } from "../lib/networkStatus";
 import {
   blockNativeUser,
@@ -121,7 +126,7 @@ export default function NativeFeedScreen() {
       active = false;
     };
 
-    void AsyncStorage.getItem(`${VIBES_PRO_FEED_STYLE_KEY_PREFIX}${cacheOwnerId}`)
+    void readNativeDevicePreference(`${VIBES_PRO_FEED_STYLE_KEY_PREFIX}${cacheOwnerId}`)
       .then((value) => {
         if (active) {
           setVibesProFeedStylePreference({
@@ -149,7 +154,7 @@ export default function NativeFeedScreen() {
       active = false;
     };
 
-    void AsyncStorage.getItem(`${VIBES_PRO_PHOTO_MODE_KEY_PREFIX}${cacheOwnerId}`)
+    void readNativeDevicePreference(`${VIBES_PRO_PHOTO_MODE_KEY_PREFIX}${cacheOwnerId}`)
       .then((value) => {
         if (active) {
           setVibesProPhotoPreference({ ownerId: cacheOwnerId, enabled: value === "photo" });
@@ -174,7 +179,7 @@ export default function NativeFeedScreen() {
       active = false;
     };
 
-    void AsyncStorage.getItem(`${VIBES_PRO_POSTCARD_THEME_KEY_PREFIX}${cacheOwnerId}`)
+    void readNativeDevicePreference(`${VIBES_PRO_POSTCARD_THEME_KEY_PREFIX}${cacheOwnerId}`)
       .then((value) => {
         const theme: NativePostcardTheme | null =
           value === "bluesky" ||
@@ -203,12 +208,12 @@ export default function NativeFeedScreen() {
   }, [cacheOwnerId, isVibesPro]);
   const saveVibesProFeedStyle = useCallback(async (style: NativeFeedStyle) => {
     if (!cacheOwnerId) throw new Error("Sign in before changing the Feed style.");
-    await AsyncStorage.setItem(`${VIBES_PRO_FEED_STYLE_KEY_PREFIX}${cacheOwnerId}`, style);
+    await writeNativeDevicePreference(`${VIBES_PRO_FEED_STYLE_KEY_PREFIX}${cacheOwnerId}`, style);
     setVibesProFeedStylePreference({ ownerId: cacheOwnerId, style });
   }, [cacheOwnerId]);
   const saveVibesProPhotoMode = useCallback(async (enabled: boolean) => {
     if (!cacheOwnerId) throw new Error("Sign in before changing the Feed style.");
-    await AsyncStorage.setItem(
+    await writeNativeDevicePreference(
       `${VIBES_PRO_PHOTO_MODE_KEY_PREFIX}${cacheOwnerId}`,
       enabled ? "photo" : "default",
     );
@@ -217,8 +222,8 @@ export default function NativeFeedScreen() {
   const saveVibesProPostcardTheme = useCallback(async (theme: NativePostcardTheme | null) => {
     if (!cacheOwnerId) throw new Error("Sign in before changing the Postcard theme.");
     const key = `${VIBES_PRO_POSTCARD_THEME_KEY_PREFIX}${cacheOwnerId}`;
-    if (theme === null) await AsyncStorage.removeItem(key);
-    else await AsyncStorage.setItem(key, theme);
+    if (theme === null) await removeNativeDevicePreference(key);
+    else await writeNativeDevicePreference(key, theme);
     setVibesProPostcardThemePreference({ ownerId: cacheOwnerId, theme });
   }, [cacheOwnerId]);
   const feedQueryKey = nativeFeedQueryKey(cacheOwnerId ?? "");

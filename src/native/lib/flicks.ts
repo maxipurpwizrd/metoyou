@@ -1,4 +1,5 @@
 import { nativeSupabase } from "./supabase";
+import { getNativePublicProfileById } from "./profile";
 
 export const NATIVE_FLICKS_PAGE_SIZE = 7;
 
@@ -98,12 +99,7 @@ export async function fetchNativeFlickById(postId: string): Promise<NativeFlick 
   const imageUrl = data.image_url ?? data.image_original_url;
   if (!imageUrl) return null;
 
-  const { data: profile, error: profileError } = await nativeSupabase
-    .from("public_profiles")
-    .select("username, profile_pic")
-    .eq("id", data.author_id)
-    .maybeSingle();
-  if (profileError) throw profileError;
+  const profile = await getNativePublicProfileById(data.author_id);
 
   return {
     ...data,

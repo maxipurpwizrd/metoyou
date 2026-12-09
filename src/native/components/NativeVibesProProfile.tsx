@@ -20,11 +20,13 @@ import {
 import { manipulateAsync, SaveFormat } from "expo-image-manipulator";
 import * as ImagePicker from "expo-image-picker";
 import { LinearGradient } from "expo-linear-gradient";
-import * as ExpoLinking from "expo-linking";
+import { VideoView, useVideoPlayer } from "expo-video";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { nativeSupabase } from "../lib/supabase";
+import { updateMyNativeProfile } from "../lib/profile";
+import { profileShareUrl } from "../lib/deepLinks";
 import { useRouter } from "expo-router";
-import { MessageCircle } from "lucide-react-native";
+import { MessageCircle, Pause, Play } from "lucide-react-native";
 import type { NativeProfile } from "../lib/profile";
 import type { PostRecord } from "../../types/post";
 import NativeBlurBackdrop from "./NativeBlurBackdrop";
@@ -32,6 +34,7 @@ import NativeConfirmDialog from "./NativeConfirmDialog";
 import NativeSkeleton from "./NativeSkeleton";
 import { NativeProfilePostsSkeleton } from "./NativeScreenSkeletons";
 import { NATIVE_THEME_COLORS, useNativeTheme } from "../contexts/NativeThemeProvider";
+import { deleteNativeR2Media, uploadNativeR2Media } from "../lib/r2MediaUpload";
 
 const REPORT_REASONS = [
   "Spam",
@@ -149,6 +152,10 @@ export default function NativeVibesProProfile({
   const isBlueSky = theme === "bluesky";
   const colors = NATIVE_THEME_COLORS[theme];
   const carouselRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const videoPlayer = useVideoPlayer(null, (player) => {
+    player.loop = true;
+    player.muted = true;
+  });
   const isOwnProfile = profile.id === viewerId;
   const [menuOpen, setMenuOpen] = useState(false);
   const [statusOpen, setStatusOpen] = useState(false);
@@ -184,6 +191,8 @@ export default function NativeVibesProProfile({
   const [cropOffsetY, setCropOffsetY] = useState(0);
   const [portraitBusy, setPortraitBusy] = useState(false);
   const [activePost, setActivePost] = useState(0);
+  const [activeVideoPostId, setActiveVideoPostId] = useState<string | null>(null);
+  const [videoPlaybackError, setVideoPlaybackError] = useState<string | null>(null);
   const portraitUrl = profile.vibes_pro_portrait ?? profile.profile_pic ?? null;
   const cardWidth = Math.min(Math.round(width * 0.56), 240);
   const followLabel = isFollowing && isFollowedBy
@@ -225,10 +234,11 @@ export default function NativeVibesProProfile({
 
   const shareProfile = async () => {
     try {
+      const url = profileShareUrl(profile.username);
       await Share.share({
         title: `${profile.username}'s profile`,
-        message: `Check out @${profile.username} on MeToYou.`,
-        url: ExpoLinking.createURL(`/profile/${encodeURIComponent(profile.username)}`),
+        message: `Check out @${profile.username} on MeToYou.\n\n${url}`,
+        url,
       });
     } catch (cause) {
       Alert.alert(
@@ -290,25 +300,26 @@ export default function NativeVibesProProfile({
       });
       if (!optimized.base64) throw new Error("The selected portrait could not be processed.");
 
-      const path = `${profile.id}/${Date.now()}-${Math.random().toString(36).slice(2)}.jpg`;
-      const storage = nativeSupabase.storage.from("profile-pictures");
-      const { error: uploadError } = await storage.upload(path, decodeBase64(optimized.base64), {
+      const url = await uploadNativeR2Media({
+        category: "vibespro-portrait",
         contentType: "image/jpeg",
-        upsert: false,
+        base64: optimized.base64,
       });
-      if (uploadError) throw uploadError;
-      const url = storage.getPublicUrl(path).data.publicUrl;
       const update = {
         vibes_pro_portrait: url,
         profile_pic: profile.profile_pic ?? url,
       };
-      const { error: profileError } = await nativeSupabase
-        .from("profiles")
-        .update(update)
-        .eq("id", profile.id);
-      if (profileError) throw profileError;
-
-      onProfileUpdated({ ...profile, ...update });
+      try {
+        await updateMyNativeProfile(update);
+        onProfileUpdated({ ...profile, ...update });
+      } catch (cause) {
+        try {
+          await deleteNativeR2Media(url);
+        } catch (cleanupCause) {
+          console.warn("Could not clean up a VibesPro portrait after profile update failed.", cleanupCause);
+        }
+        throw cause;
+      }
       setCropAsset(null);
       setCropOpen(false);
       setCropChoiceOpen(false);
@@ -408,6 +419,39 @@ export default function NativeVibesProProfile({
   const onCarouselScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const index = Math.round(event.nativeEvent.contentOffset.x / (cardWidth + 12));
     setActivePost(Math.max(0, Math.min(posts.length - 1, index)));
+  };
+
+  useEffect(() => {
+    if (activeVideoPostId && posts[activePost]?.id !== activeVideoPostId) {
+      videoPlayer.pause();
+      setActiveVideoPostId(null);
+    }
+  }, [activePost, activeVideoPostId, posts, videoPlayer]);
+
+  useEffect(() => {
+    const subscription = videoPlayer.addListener("statusChange", ({ status, error }) => {
+      if (status === "error") setVideoPlaybackError(error?.message ?? "This video could not be played.");
+      else setVideoPlaybackError(null);
+    });
+    return () => subscription.remove();
+  }, [videoPlayer]);
+
+  useEffect(() => () => videoPlayer.pause(), [videoPlayer]);
+
+  const handlePostPress = (post: PostRecord) => {
+    if (post.video_url) {
+      if (activeVideoPostId === post.id) {
+        videoPlayer.pause();
+        setActiveVideoPostId(null);
+      } else {
+        setVideoPlaybackError(null);
+        videoPlayer.replace(post.video_url);
+        videoPlayer.play();
+        setActiveVideoPostId(post.id);
+      }
+      return;
+    }
+    if (post.image_url) onOpenPost(post);
   };
 
   const handleFollowPress = () => {
@@ -585,21 +629,44 @@ export default function NativeVibesProProfile({
                 {posts.map((post, index) => {
                   const media = post.image_url;
                   const highlighted = Boolean(post.highlighted);
+                  const isVideo = Boolean(post.video_url);
+                  const isPlayingVideo = activeVideoPostId === post.id;
                   return (
                     <Pressable
                       key={post.id}
                       accessibilityRole="button"
-                      disabled={!media}
-                      onPress={() => media && onOpenPost(post)}
-                      style={[styles.postCard, { width: cardWidth, height: Math.min(Math.round(height * 0.24), 210) }]}
+                      accessibilityLabel={isVideo ? `${isPlayingVideo ? "Pause" : "Play"} video` : "Open post"}
+                      disabled={!media && !isVideo}
+                      onPress={() => handlePostPress(post)}
+                      style={[styles.postCard, { width: cardWidth, height: Math.min(Math.round(height * 0.32), 260) }]}
                     >
                       {media ? (
                         <Image source={{ uri: media }} style={StyleSheet.absoluteFill} resizeMode="cover" />
+                      ) : isVideo ? (
+                        <View style={styles.videoPlaceholder} />
                       ) : (
                         <View style={styles.textPost}>
                           <Text numberOfLines={5} style={styles.textPostText}>{post.text || "A Vibe to remember"}</Text>
                         </View>
                       )}
+                      {isPlayingVideo ? (
+                        <VideoView
+                          contentFit="cover"
+                          nativeControls={false}
+                          player={videoPlayer}
+                          style={StyleSheet.absoluteFill}
+                          surfaceType="textureView"
+                        />
+                      ) : isVideo ? (
+                        <View pointerEvents="none" style={styles.videoPlayButton}>
+                          <Play color="#ffffff" fill="#ffffff" size={22} />
+                        </View>
+                      ) : null}
+                      {isPlayingVideo && videoPlaybackError ? (
+                        <View pointerEvents="none" style={styles.videoErrorWrap}>
+                          <Text style={styles.videoErrorText}>{videoPlaybackError}</Text>
+                        </View>
+                      ) : null}
                       <View style={styles.postShade} />
                       <View style={styles.postStats}>
                         <Text style={styles.postStat}>❤️ {post.likes_count ?? 0}</Text>
@@ -611,25 +678,6 @@ export default function NativeVibesProProfile({
                   );
                 })}
               </ScrollView>
-              <ScrollView
-                horizontal
-                contentContainerStyle={[styles.carouselDots, { minWidth: width - 56 }]}
-                showsHorizontalScrollIndicator={false}
-              >
-                {posts.map((post, index) => (
-                  <Pressable
-                    key={post.id}
-                    accessibilityLabel={`Go to post ${index + 1}`}
-                    onPress={() => {
-                      carouselRef.current?.scrollTo({ x: index * (cardWidth + 12), animated: true });
-                      setActivePost(index);
-                    }}
-                    style={[styles.dot, isBlueSky && styles.blueSkyDot, index === activePost && (isBlueSky ? styles.blueSkyActiveDot : styles.activeDot)]}
-                  />
-                ))}
-              </ScrollView>
-              <Text style={[styles.premiumCaption, isBlueSky && styles.blueSkyText]}>✦  VIBESPRO MEMBER  ✦</Text>
-              <Text style={[styles.carouselHint, isBlueSky && styles.blueSkyMuted]}>{isOwnProfile ? "Your brightest moments" : "Premium member"}</Text>
             </>
           )}
         </View>
@@ -1009,18 +1057,16 @@ const styles = StyleSheet.create({
   postCard: { position: "relative", overflow: "hidden", justifyContent: "flex-end", borderWidth: 1, borderColor: "rgba(217,119,6,0.35)", borderRadius: 18, backgroundColor: "#111827" },
   textPost: { flex: 1, alignItems: "center", justifyContent: "center", padding: 14 },
   textPostText: { color: "rgba(255,255,255,0.8)", fontSize: 13, textAlign: "center" },
+  videoPlaceholder: { ...StyleSheet.absoluteFillObject, backgroundColor: "#111827" },
+  videoPlayButton: { ...StyleSheet.absoluteFill, zIndex: 1, alignItems: "center", justifyContent: "center" },
+  videoErrorWrap: { ...StyleSheet.absoluteFill, zIndex: 2, alignItems: "center", justifyContent: "center", padding: 14, backgroundColor: "rgba(15,23,42,0.72)" },
+  videoErrorText: { color: "#ffffff", fontSize: 12, textAlign: "center" },
   postShade: { ...StyleSheet.absoluteFill, backgroundColor: "rgba(0,0,0,0.18)" },
   postStats: { zIndex: 1, flexDirection: "row", alignItems: "center", gap: 7, padding: 8 },
   postStat: { overflow: "hidden", paddingHorizontal: 7, paddingVertical: 4, borderRadius: 99, color: "#ffffff", backgroundColor: "rgba(255,255,255,0.14)", fontSize: 10, fontWeight: "700" },
   postBadge: { marginLeft: "auto", color: "#fcd34d", fontSize: 9, fontWeight: "800" },
   activePostIndicator: { position: "absolute", top: 0, left: 0, right: 0, height: 2, backgroundColor: "#fbbf24" },
-  carouselDots: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, marginTop: 7, paddingHorizontal: 14 },
-  dot: { width: 7, height: 7, borderRadius: 4, backgroundColor: "rgba(255,255,255,0.3)" },
-  activeDot: { backgroundColor: "#fbbf24" },
-  blueSkyDot: { backgroundColor: "rgba(255,255,255,0.38)" },
   blueSkyActiveDot: { backgroundColor: "#54b8ff" },
-  premiumCaption: { marginTop: 8, color: "#fcd34d", fontSize: 10, fontWeight: "700", letterSpacing: 2, textAlign: "center" },
-  carouselHint: { marginTop: 3, color: "rgba(255,255,255,0.58)", fontSize: 10, textAlign: "center" },
   modalBackdrop: { flex: 1, justifyContent: "center", padding: 22, backgroundColor: "rgba(0,0,0,0.76)" },
   menuCard: { width: "100%", maxWidth: 390, padding: 16, borderWidth: 1, borderColor: "rgba(253,230,138,0.3)", borderRadius: 26, backgroundColor: "rgba(2,6,23,0.98)", elevation: 12 },
   modalHeadingRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 12, padding: 10, borderWidth: 1, borderColor: "rgba(253,230,138,0.2)", borderRadius: 18, backgroundColor: "rgba(251,191,36,0.1)" },

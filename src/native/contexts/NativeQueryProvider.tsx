@@ -1,7 +1,7 @@
 import { focusManager, onlineManager, QueryClientProvider } from "@tanstack/react-query";
 import * as Network from "expo-network";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { AppState, type AppStateStatus } from "react-native";
+import { AppState, Platform, type AppStateStatus } from "react-native";
 import { nativeQueryClient } from "../lib/queryClient";
 import { nativeAccountQueryFilter } from "../lib/queryKeys";
 import {
@@ -39,8 +39,9 @@ export function NativeQueryProvider({ children }: { children: ReactNode }) {
     let networkEventsReceived = 0;
     let offlineTimer: ReturnType<typeof setTimeout> | null = null;
     const applyNetworkState = (state: Network.NetworkState) => {
-      const isReportedOffline = state.isInternetReachable === false || state.isConnected === false;
-      setNativeConnectivityOffline(isReportedOffline, state.isInternetReachable ?? null, state.isConnected ?? null);
+      const internetReachable = Platform.OS === "ios" ? null : state.isInternetReachable ?? null;
+      const isReportedOffline = internetReachable === false || state.isConnected === false;
+      setNativeConnectivityOffline(isReportedOffline, internetReachable, state.isConnected ?? null);
     };
     const unsubscribeNetworkStatus = subscribeToNativeNetworkStatus((state) => {
       if (!active) return;

@@ -1,4 +1,5 @@
 import type { RealtimeChannel } from "@supabase/supabase-js";
+import { getNativePublicProfilesByIds } from "./profile";
 import { nativeSupabase } from "./supabase";
 
 export type NativeNotification = {
@@ -37,23 +38,7 @@ export async function fetchNativeNotifications(userId: string): Promise<NativeNo
     !isSelfPostActivity(item.type ?? "", item.actor_id, userId)
   );
   const actorIds = Array.from(new Set(rows.map((item) => item.actor_id).filter(Boolean)));
-  const profileById = new Map<string, { username: string; profile_pic: string | null }>();
-
-  if (actorIds.length > 0) {
-    const { data: profiles, error: profileError } = await nativeSupabase
-      .from("public_profiles")
-      .select("id, username, profile_pic")
-      .in("id", actorIds);
-    if (profileError) throw profileError;
-    for (const profile of profiles ?? []) {
-      if (profile.id && profile.username) {
-        profileById.set(profile.id, {
-          username: profile.username,
-          profile_pic: profile.profile_pic,
-        });
-      }
-    }
-  }
+  const profileById = await getNativePublicProfilesByIds(actorIds);
 
   return rows.map((item) => {
     const actor = item.actor_id ? profileById.get(item.actor_id) : null;

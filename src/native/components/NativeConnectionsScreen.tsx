@@ -12,6 +12,7 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { useQuery } from "@tanstack/react-query";
 import { LinearGradient } from "expo-linear-gradient";
 import { SafeAreaView } from "react-native-safe-area-context";
+import { useNativeAuth } from "../contexts/NativeAuthProvider";
 import { useNativeTheme, NATIVE_THEME_COLORS } from "../contexts/NativeThemeProvider";
 import { fetchNativeConnections, type NativeConnectionTab } from "../lib/profile";
 import { nativeProfileConnectionsQueryKey } from "../lib/queryKeys";
@@ -33,15 +34,17 @@ export default function NativeConnectionsScreen() {
   const params = useLocalSearchParams<{ profileId?: string | string[]; username?: string | string[] }>();
   const profileId = Array.isArray(params.profileId) ? params.profileId[0] : params.profileId;
   const username = Array.isArray(params.username) ? params.username[0] : params.username;
+  const { session } = useNativeAuth();
+  const viewerId = session?.user.id ?? null;
   const [tab, setTab] = useState<NativeConnectionTab>("followers");
   const router = useRouter();
   const { theme } = useNativeTheme();
   const isBlueSky = theme === "bluesky";
   const colors = NATIVE_THEME_COLORS[theme];
   const query = useQuery({
-    queryKey: nativeProfileConnectionsQueryKey(profileId ?? "", tab),
+    queryKey: nativeProfileConnectionsQueryKey(viewerId ?? "", profileId ?? "", tab),
     queryFn: () => fetchNativeConnections(profileId!, tab),
-    enabled: Boolean(profileId),
+    enabled: Boolean(viewerId && profileId),
     staleTime: 30_000,
   });
   const connections = query.data ?? [];

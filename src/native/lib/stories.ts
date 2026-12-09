@@ -1,4 +1,5 @@
 import { nativeSupabase } from "./supabase";
+import { deleteNativeR2Media, uploadNativeR2Media } from "./r2MediaUpload";
 
 export type NativeStory = {
   id: string;
@@ -68,44 +69,39 @@ export async function createNativeStory(input: {
     throw new Error("Add text or a photo to share a story.");
   }
 
-  const storage = nativeSupabase.storage.from("posts-images");
-  const uploadedPaths: string[] = [];
+  const uploadedReferences: string[] = [];
   let imageUrl: string | null = null;
   let imageOriginalUrl: string | null = null;
 
   if (input.imageBase64) {
-    const basePath = `${input.authorId}/story-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    const optimizedPath = `${basePath}-optimized.jpg`;
-    const { error: optimizedError } = await storage.upload(
-      optimizedPath,
-      decodeBase64(input.imageBase64),
-      { contentType: "image/jpeg", upsert: false },
-    );
-    if (optimizedError) throw optimizedError;
-    uploadedPaths.push(optimizedPath);
-    imageUrl = storage.getPublicUrl(optimizedPath).data.publicUrl;
+    imageUrl = await uploadNativeR2Media({
+      category: "story-image",
+      contentType: "image/jpeg",
+      base64: input.imageBase64,
+    });
+    uploadedReferences.push(imageUrl);
 
     if (input.originalImageBase64 && input.originalImageBase64 !== input.imageBase64) {
       const originalMimeType = input.originalImageMimeType ?? "image/jpeg";
-      const extension =
-        originalMimeType.split("/")[1]?.split(/[;+]/)[0]?.replace(/[^a-z0-9-]/gi, "") || "jpg";
-      const originalPath = `${basePath}-original.${extension}`;
-      const { error: originalError } = await storage.upload(
-        originalPath,
-        decodeBase64(input.originalImageBase64),
-        { contentType: originalMimeType, upsert: false },
-      );
-      if (originalError) {
-        const { error: cleanupError } = await storage.remove(uploadedPaths);
-        if (cleanupError) {
+      try {
+        imageOriginalUrl = await uploadNativeR2Media({
+          category: "story-image",
+          contentType: originalMimeType,
+          base64: input.originalImageBase64,
+        });
+        uploadedReferences.push(imageOriginalUrl);
+      } catch (cause) {
+        try {
+          await Promise.all(uploadedReferences.map((reference) =>
+            deleteNativeR2Media(reference)
+          ));
+        } catch (cleanupCause) {
           throw new Error(
-            `Could not upload the original story image: ${originalError.message}. The optimized image could not be removed: ${cleanupError.message}`,
+            `Could not upload the original story image: ${cause instanceof Error ? cause.message : "Unknown error"}. The optimized image could not be removed: ${cleanupCause instanceof Error ? cleanupCause.message : "Unknown cleanup error"}`,
           );
         }
-        throw originalError;
+        throw cause;
       }
-      uploadedPaths.push(originalPath);
-      imageOriginalUrl = storage.getPublicUrl(originalPath).data.publicUrl;
     } else {
       imageOriginalUrl = imageUrl;
     }
@@ -133,11 +129,14 @@ export async function createNativeStory(input: {
     .single();
 
   if (error) {
-    if (uploadedPaths.length > 0) {
-      const { error: cleanupError } = await storage.remove(uploadedPaths);
-      if (cleanupError) {
+    if (uploadedReferences.length > 0) {
+      try {
+        await Promise.all(uploadedReferences.map((reference) =>
+          deleteNativeR2Media(reference)
+        ));
+      } catch (cleanupCause) {
         throw new Error(
-          `Could not create the story: ${error.message}. Its uploaded image could not be removed: ${cleanupError.message}`,
+          `Could not create the story: ${error.message}. Its uploaded image could not be removed: ${cleanupCause instanceof Error ? cleanupCause.message : "Unknown cleanup error"}`,
         );
       }
     }

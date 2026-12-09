@@ -10,11 +10,15 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { Link } from "expo-router";
+import { Link, useLocalSearchParams } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { signIn } from "../../src/native/lib/auth";
+import { getSafeNativeAuthReturnTo } from "../../src/native/lib/deepLinks";
 
 export default function LoginScreen() {
+  const params = useLocalSearchParams<{ returnTo?: string | string[] }>();
+  const rawReturnTo = Array.isArray(params.returnTo) ? params.returnTo[0] : params.returnTo;
+  const returnTo = getSafeNativeAuthReturnTo(rawReturnTo);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -110,7 +114,12 @@ export default function LoginScreen() {
 
           <View style={styles.footer}>
             <Text style={styles.footerText}>New to MeToYou? </Text>
-            <Link href="/(auth)/signup" asChild>
+            <Link
+              href={returnTo
+                ? { pathname: "/(auth)/signup", params: { returnTo } }
+                : "/(auth)/signup"}
+              asChild
+            >
               <Pressable accessibilityRole="link"><Text style={styles.link}>Create account</Text></Pressable>
             </Link>
           </View>

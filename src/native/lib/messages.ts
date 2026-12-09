@@ -1,5 +1,7 @@
 import type { MessageThread } from "../../types/message";
 import { nativeSupabase } from "./supabase";
+import { getNativePublicProfilesByIds } from "./profile";
+import type { NativeMessageThread } from "./messageThreadCache";
 
 export type NativeConversationRequestStatus = {
   isMutualFollow: boolean;
@@ -76,7 +78,7 @@ export async function fetchNativeConversationRequestStatus(
   };
 }
 
-export async function fetchNativeMessageThreads(userId: string): Promise<MessageThread[]> {
+export async function fetchNativeMessageThreads(userId: string): Promise<NativeMessageThread[]> {
   const { data: conversations, error: conversationsError } = await nativeSupabase
     .from("conversations")
     .select("id, user_1, user_2, last_message_at")
@@ -112,10 +114,7 @@ export async function fetchNativeMessageThreads(userId: string): Promise<Message
   const followedUserIds = new Set((followedUsers ?? []).map((row) => row.following_id as string));
   const followerIds = new Set((followers ?? []).map((row) => row.follower_id as string));
 
-  const profilesPromise = nativeSupabase
-    .from("public_profiles")
-    .select("id, username")
-    .in("id", otherIds);
+  const profilesPromise = getNativePublicProfilesByIds(otherIds);
   const activityByConversation = new Map<string, Awaited<ReturnType<typeof fetchNativeConversationMessageActivity>>>();
   const previewConcurrency = 8;
 
@@ -131,10 +130,7 @@ export async function fetchNativeMessageThreads(userId: string): Promise<Message
     for (const [conversationId, activity] of activities) activityByConversation.set(conversationId, activity);
   }
 
-  const { data: profiles, error: profilesError } = await profilesPromise;
-  if (profilesError) throw profilesError;
-
-  const usernameById = new Map((profiles ?? []).map((profile) => [profile.id, profile.username]));
+  const profiles = await profilesPromise;
 
   return latestConversations.map((conversation) => {
     const otherId = conversation.user_1 === userId ? conversation.user_2 : conversation.user_1;
@@ -143,7 +139,9 @@ export async function fetchNativeMessageThreads(userId: string): Promise<Message
     return {
       conversationId: conversation.id,
       otherId,
-      otherUsername: usernameById.get(otherId) || "User",
+      otherUsername: profiles.get(otherId)?.username || "User",
+      otherName: profiles.get(otherId)?.username || "User",
+      otherProfilePic: profiles.get(otherId)?.profile_pic ?? null,
       lastText: activity?.latestMessage?.text,
       lastTime: activity?.latestMessage?.created_at ?? conversation.last_message_at ?? undefined,
       hasOutgoingMessages: activity?.hasOutgoingMessages ?? false,

@@ -20,13 +20,13 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { LinearGradient } from "expo-linear-gradient";
 import * as Clipboard from "expo-clipboard";
 import { useRouter } from "expo-router";
-import * as ExpoLinking from "expo-linking";
 import { ChevronDown, Focus } from "lucide-react-native";
 import NativeBlurBackdrop from "./NativeBlurBackdrop";
 import NativeGlassSurface, { NATIVE_LIQUID_GLASS_PRESSED } from "./NativeGlassSurface";
 import type { PostRecord } from "../../types/post";
 import { getRelativeTime } from "../../lib/time";
 import { isVibesProEnabled } from "../../lib/vibesPro";
+import { postShareUrl } from "../lib/deepLinks";
 import { useNativeAuth } from "../contexts/NativeAuthProvider";
 import { NATIVE_THEME_COLORS, useNativeTheme } from "../contexts/NativeThemeProvider";
 import NativeCommentsSheet from "./NativeCommentsSheet";
@@ -441,12 +441,12 @@ export default function NativePostCard({
   };
 
   const share = async () => {
-    const feedUrl = ExpoLinking.createURL("");
-    const message = [text, post.image_url, feedUrl].filter(Boolean).join("\n\n");
+    const url = postShareUrl(post.id);
+    const message = [text, url].filter(Boolean).join("\n\n");
     await Share.share({
       title: `${username}'s post`,
       message: message || "Check out this MeToYou post.",
-      url: feedUrl,
+      url,
     });
   };
 

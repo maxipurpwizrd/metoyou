@@ -1,24 +1,112 @@
 import type { PostRecord } from "../../types/post";
-import { normalizeNativeVibesProEntitlement, type NativeVibesProEntitlement } from "./entitlement";
-import { hydrateNativePostLikeCounts } from "./feed";
+import { normalizeNativeVibesProEntitlement, type NativeEntitlements } from "./entitlement";
+import { hydrateNativePostLikeCounts } from "./postCounts";
 import { nativeSupabase } from "./supabase";
 
-export type NativeProfile = {
+export type NativePublicProfile = {
   id: string;
   username: string;
-  email?: string | null;
-  bio?: string | null;
-  profile_pic?: string | null;
-  profile_original_pic?: string | null;
-  vibes_pro_portrait?: string | null;
-  is_vibes_pro?: boolean | null;
-  is_vibespro?: boolean | null;
-  vibes_pro?: boolean | null;
-  interests?: string[] | null;
-  hommies_count?: number | null;
-  snapshots_count?: number | null;
-  vibes_count?: number | null;
+  bio: string | null;
+  profile_pic: string | null;
+  vibes_pro_portrait: string | null;
+  vibes_pro: boolean;
+  interests: string[];
 };
+
+export type NativePrivateProfile = Omit<NativePublicProfile, "vibes_pro"> & {
+  email: string | null;
+  language: string | null;
+};
+
+export type NativeProfile = NativePublicProfile | NativePrivateProfile;
+
+export type NativeProfilePatch = Partial<
+  Pick<NativePrivateProfile, "username" | "bio" | "profile_pic" | "vibes_pro_portrait" | "interests" | "language">
+>;
+
+export type NativeProfileCreateInput = {
+  username: string;
+  language: string;
+};
+
+export type NativeProfileSearchResult = Pick<NativePublicProfile, "id" | "username" | "profile_pic">;
+
+const PUBLIC_PROFILE_COLUMNS = "id, username, bio, profile_pic, vibes_pro_portrait, vibes_pro";
+const PRIVATE_PROFILE_COLUMNS = "id, username, bio, profile_pic, vibes_pro_portrait, interests, language";
+const ENTITLEMENT_COLUMNS = "is_vibes_pro, vibes_pro_until";
+const EDITABLE_PROFILE_COLUMNS = [
+  "username",
+  "bio",
+  "profile_pic",
+  "vibes_pro_portrait",
+  "interests",
+  "language",
+] as const satisfies readonly (keyof NativeProfilePatch)[];
+
+type PublicProfileRow = {
+  id: string;
+  username: string | null;
+  bio: string | null;
+  profile_pic: string | null;
+  vibes_pro_portrait: string | null;
+  vibes_pro: boolean | null;
+};
+
+type PrivateProfileRow = Omit<PublicProfileRow, "vibes_pro"> & {
+  interests: string[] | null;
+  language: string | null;
+};
+
+export function mapNativePublicProfile(row: PublicProfileRow): NativePublicProfile {
+  return {
+    id: row.id,
+    username: row.username ?? row.id,
+    bio: row.bio ?? null,
+    profile_pic: row.profile_pic ?? null,
+    vibes_pro_portrait: row.vibes_pro_portrait ?? null,
+    vibes_pro: row.vibes_pro === true,
+    interests: [],
+  };
+}
+
+export function mapNativePrivateProfile(
+  row: PrivateProfileRow,
+  email: string | null,
+): NativePrivateProfile {
+  return {
+    id: row.id,
+    username: row.username ?? row.id,
+    bio: row.bio ?? null,
+    profile_pic: row.profile_pic ?? null,
+    vibes_pro_portrait: row.vibes_pro_portrait ?? null,
+    interests: Array.isArray(row.interests) ? row.interests.filter((value): value is string => typeof value === "string") : [],
+    language: row.language ?? null,
+    email,
+  };
+}
+
+export function buildNativeProfileCreatePayload(input: NativeProfileCreateInput) {
+  return {
+    username: input.username,
+    bio: "",
+    profile_pic: null,
+    interests: [],
+    language: input.language,
+  };
+}
+
+export function buildNativeProfilePatch(patch: NativeProfilePatch): NativeProfilePatch {
+  const next: NativeProfilePatch = {};
+  for (const key of EDITABLE_PROFILE_COLUMNS) {
+    if (key in patch) {
+      Object.assign(next, { [key]: patch[key] });
+    }
+  }
+  if (Object.keys(next).length === 0) {
+    throw new Error("No editable profile fields were provided.");
+  }
+  return next;
+}
 
 export type NativeProfileConnection = {
   id: string;
@@ -35,48 +123,137 @@ export type NativeFollowInfo = {
 
 export type NativeConnectionTab = "friends" | "following" | "followers";
 
-export async function fetchNativeVibesProEntitlement(userId: string): Promise<NativeVibesProEntitlement> {
+async function getAuthenticatedUser() {
+  const { data, error } = await nativeSupabase.auth.getUser();
+  if (error) throw error;
+  if (!data.user) throw new Error("Authentication is required.");
+  return data.user;
+}
+
+export async function getMyNativeEntitlements(): Promise<NativeEntitlements> {
+  const user = await getAuthenticatedUser();
   const { data, error } = await nativeSupabase
     .from("profiles")
-    .select("*")
-    .eq("id", userId)
+    .select(ENTITLEMENT_COLUMNS)
+    .eq("id", user.id)
     .maybeSingle();
   if (error) throw error;
   if (!data) throw new Error("Your profile could not be found.");
 
-  const profile = data as {
+  return normalizeNativeVibesProEntitlement(data as {
     is_vibes_pro?: boolean | null;
-    is_vibespro?: boolean | null;
-    vibes_pro?: boolean | null;
     vibes_pro_until?: string | null;
-  };
-  return normalizeNativeVibesProEntitlement(profile);
+  });
 }
 
-export async function fetchNativeProfileById(userId: string): Promise<NativeProfile | null> {
+export async function getMyNativeProfile(): Promise<NativePrivateProfile | null> {
+  const user = await getAuthenticatedUser();
   const { data, error } = await nativeSupabase
     .from("profiles")
-    .select("*")
-    .eq("id", userId)
+    .select(PRIVATE_PROFILE_COLUMNS)
+    .eq("id", user.id)
     .maybeSingle();
   if (error) throw error;
-  return data as NativeProfile | null;
+  return data
+    ? mapNativePrivateProfile(data as PrivateProfileRow, user.email ?? null)
+    : null;
 }
 
-export async function fetchNativeProfileByUsername(username: string): Promise<NativeProfile | null> {
+export async function getNativePublicProfileByUsername(username: string): Promise<NativePublicProfile | null> {
   const { data, error } = await nativeSupabase
     .from("public_profiles")
-    .select("*")
+    .select(PUBLIC_PROFILE_COLUMNS)
     .eq("username", username)
     .maybeSingle();
   if (error) throw error;
-  return data as NativeProfile | null;
+  return data ? mapNativePublicProfile(data as PublicProfileRow) : null;
+}
+
+export async function getNativePublicProfileById(userId: string): Promise<NativePublicProfile | null> {
+  const { data, error } = await nativeSupabase
+    .from("public_profiles")
+    .select(PUBLIC_PROFILE_COLUMNS)
+    .eq("id", userId)
+    .maybeSingle();
+  if (error) throw error;
+  return data ? mapNativePublicProfile(data as PublicProfileRow) : null;
+}
+
+export async function getNativePublicProfilesByIds(userIds: string[]) {
+  const uniqueIds = [...new Set(userIds.filter(Boolean))];
+  if (uniqueIds.length === 0) return new Map<string, NativePublicProfile>();
+  const { data, error } = await nativeSupabase
+    .from("public_profiles")
+    .select(PUBLIC_PROFILE_COLUMNS)
+    .in("id", uniqueIds);
+  if (error) throw error;
+  return new Map(
+    (data ?? []).map((row) => {
+      const profile = mapNativePublicProfile(row as PublicProfileRow);
+      return [profile.id, profile] as const;
+    }),
+  );
+}
+
+export async function searchNativePublicProfiles(query: string): Promise<NativeProfileSearchResult[]> {
+  const normalizedQuery = query.trim();
+  if (!normalizedQuery) return [];
+  const { data, error } = await nativeSupabase
+    .from("public_profiles")
+    .select("id, username, profile_pic")
+    .ilike("username", `%${normalizedQuery}%`)
+    .limit(20);
+  if (error) throw error;
+  return (data ?? []).flatMap((profile) => profile.username
+    ? [{ id: profile.id, username: profile.username, profile_pic: profile.profile_pic }]
+    : []);
+}
+
+export async function isNativeUsernameTaken(username: string, ownUserId: string): Promise<boolean> {
+  const { data, error } = await nativeSupabase
+    .from("public_profiles")
+    .select("id")
+    .eq("username", username)
+    .maybeSingle();
+  if (error) throw error;
+  return Boolean(data && data.id !== ownUserId);
+}
+
+export async function createOrRecoverMyNativeProfile(input: NativeProfileCreateInput): Promise<void> {
+  const user = await getAuthenticatedUser();
+  const { error } = await nativeSupabase
+    .from("profiles")
+    .upsert({
+      id: user.id,
+      ...buildNativeProfileCreatePayload(input),
+    });
+  if (error) throw error;
+}
+
+export async function hasMyNativeProfile(): Promise<boolean> {
+  const user = await getAuthenticatedUser();
+  const { data, error } = await nativeSupabase
+    .from("profiles")
+    .select("id")
+    .eq("id", user.id)
+    .maybeSingle();
+  if (error) throw error;
+  return Boolean(data);
+}
+
+export async function updateMyNativeProfile(patch: NativeProfilePatch): Promise<void> {
+  const user = await getAuthenticatedUser();
+  const { error } = await nativeSupabase
+    .from("profiles")
+    .update(buildNativeProfilePatch(patch))
+    .eq("id", user.id);
+  if (error) throw error;
 }
 
 export async function fetchNativeProfilePosts(
   authorId: string,
   viewerId: string,
-  authorProfile?: NativeProfile | null,
+  authorProfile?: NativePublicProfile | NativePrivateProfile | null,
 ): Promise<PostRecord[]> {
   const { data, error } = await nativeSupabase
     .from("posts")
@@ -91,13 +268,7 @@ export async function fetchNativeProfilePosts(
 
   let author = authorProfile;
   if (author === undefined) {
-    const { data, error: profilesError } = await nativeSupabase
-      .from("public_profiles")
-      .select("*")
-      .eq("id", authorId)
-      .maybeSingle();
-    if (profilesError) throw profilesError;
-    author = data as NativeProfile | null;
+    author = await getNativePublicProfileById(authorId);
   }
 
   const { data: likes, error: likesError } = await nativeSupabase
@@ -114,8 +285,8 @@ export async function fetchNativeProfilePosts(
       ? {
           username: author.username,
           profile_pic: author.profile_pic ?? null,
-          is_vibes_pro: author.is_vibes_pro ?? null,
-          vibes_pro: author.vibes_pro ?? null,
+          is_vibes_pro: "vibes_pro" in author ? author.vibes_pro : null,
+          vibes_pro: "vibes_pro" in author ? author.vibes_pro : null,
         }
       : null,
     liked: likedIds.has(post.id),
@@ -196,13 +367,7 @@ export async function fetchNativeConnections(
       : followingIds;
   if (!ids.length) return [];
 
-  const { data, error } = await nativeSupabase
-    .from("public_profiles")
-    .select("id, username, profile_pic")
-    .in("id", ids);
-  if (error) throw error;
-
-  const profileById = new Map((data ?? []).map((profile) => [profile.id, profile]));
+  const profileById = await getNativePublicProfilesByIds(ids);
   return ids.flatMap((id) => {
     const profile = profileById.get(id);
     return profile ? [{

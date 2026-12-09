@@ -16,6 +16,7 @@ import { nativeSupabase } from "../lib/supabase";
 import { useNativeAuth } from "../contexts/NativeAuthProvider";
 import { NATIVE_THEME_COLORS, useNativeTheme } from "../contexts/NativeThemeProvider";
 import { NativePeopleRowsSkeleton } from "./NativeScreenSkeletons";
+import { requireNativeConnectionForAction } from "../lib/networkStatus";
 
 type BlockedUser = { id: string; username: string; profile_pic: string | null };
 
@@ -56,6 +57,7 @@ export default function NativeBlockedUsersScreen() {
     if (!session?.user.id || busyUserId) return;
     setBusyUserId(userId);
     try {
+      if (!await requireNativeConnectionForAction()) return;
       const { error: queryError } = await nativeSupabase
         .from("user_blocks")
         .delete()

@@ -433,9 +433,11 @@
         "npm:jsdom@^29.1.1",
         "npm:lucide-react-native@^1.57.0",
         "npm:react-dom@19.3.0",
+        "npm:react-native-compressor@^2.0.6",
         "npm:react-native-gesture-handler@3.3",
         "npm:react-native-incall-manager@^4.3.0",
         "npm:react-native-markdown-display@^7.0.2",
+        "npm:react-native-nitro-modules@0.35",
         "npm:react-native-reanimated@4.7.1",
         "npm:react-native-safe-area-context@~5.11.1",
         "npm:react-native-screens@4.30",
@@ -445,7 +447,6 @@
         "npm:react-native-worklets@0.13.0",
         "npm:react-native@0.88.1",
         "npm:react@19.3.0",
-        "npm:tus-js-client@^4.3.1",
         "npm:typescript@~6.0.3",
         "npm:vitest@^3.1.4"
       ]

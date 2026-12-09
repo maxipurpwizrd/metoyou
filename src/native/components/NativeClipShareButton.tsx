@@ -10,30 +10,26 @@ import {
   View,
 } from "react-native";
 import { VideoView, useVideoPlayer } from "expo-video";
+import { File } from "expo-file-system";
 import * as ImagePicker from "expo-image-picker";
 import { Plus } from "lucide-react-native";
 import { useNativeAuth } from "../contexts/NativeAuthProvider";
 import { NATIVE_THEME_COLORS, useNativeTheme } from "../contexts/NativeThemeProvider";
-import { getClipVideoValidationError } from "../lib/clipMediaPolicy";
-import { discardStagedClipUpload } from "../lib/clipUpload";
-import { publishNativeSurfacePost, type NativeShareAsset } from "../lib/surfacePosts";
-
-type Props = {
-  onPublished: () => void;
-};
+import {
+  getClipUploadLimitMessage,
+  getClipVideoValidationError,
+} from "../lib/clipMediaPolicy";
+import {
+  enqueueNativeClipUpload,
+} from "../lib/clipUploadManager";
+import { getClipUploadPolicy } from "../lib/clipMultipart";
+import type { NativeShareAsset } from "../lib/surfacePosts";
 
 function createUploadJobId(): string {
   return `clip-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function discardUpload(jobId: string | null) {
-  if (!jobId) return;
-  void discardStagedClipUpload(jobId).catch((cause: unknown) => {
-    console.warn("Could not remove the canceled Clip upload staging files.", cause);
-  });
-}
-
-export default function NativeClipShareButton({ onPublished }: Props) {
+export default function NativeClipShareButton() {
   const { session } = useNativeAuth();
   const { theme } = useNativeTheme();
   const colors = NATIVE_THEME_COLORS[theme];
@@ -47,11 +43,10 @@ export default function NativeClipShareButton({ onPublished }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [playerError, setPlayerError] = useState<string | null>(null);
-  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [preparationProgress, setPreparationProgress] = useState<number | null>(null);
   const pickerBusyRef = useRef(false);
   const publishBusyRef = useRef(false);
   const selectedAssetRef = useRef<NativeShareAsset | null>(null);
-
   const updateSelectedAsset = useCallback((next: NativeShareAsset) => {
     selectedAssetRef.current = next;
     setAsset(next);
@@ -113,21 +108,40 @@ export default function NativeClipShareButton({ onPublished }: Props) {
         Alert.alert("Could not choose video", "The selected video could not be opened. Please try another.");
         return;
       }
+      const actualFileSize = new File(selected.uri).size;
+      if (
+        !Number.isSafeInteger(actualFileSize) ||
+        actualFileSize === null ||
+        actualFileSize <= 0
+      ) {
+        Alert.alert(
+          "Could not choose video",
+          "The selected video size could not be determined. Please choose another video.",
+        );
+        return;
+      }
+      const uploadPolicy = await getClipUploadPolicy();
+      if (actualFileSize > uploadPolicy.maxUploadBytes) {
+        Alert.alert(
+          "Video too large",
+          getClipUploadLimitMessage(uploadPolicy.maxUploadBytes),
+        );
+        return;
+      }
       const nextAsset: NativeShareAsset = {
         uri: selected.uri,
         type: "video",
         fileName: selected.fileName?.trim() || null,
-        fileSize: selected.fileSize ?? null,
+        fileSize: actualFileSize,
         width: selected.width,
         height: selected.height,
         duration: selected.duration ?? 0,
         mimeType: selected.mimeType ?? null,
       };
-      discardUpload(uploadJobId);
       updateSelectedAsset(nextAsset);
       setCaption("");
       setUploadJobId(createUploadJobId());
-      setUploadProgress(null);
+      setPreparationProgress(null);
       setPlayerError(null);
       player.pause();
       player.replace(selected.uri);
@@ -140,12 +154,11 @@ export default function NativeClipShareButton({ onPublished }: Props) {
     } finally {
       pickerBusyRef.current = false;
     }
-  }, [player, updateSelectedAsset, uploadJobId]);
+  }, [player, updateSelectedAsset]);
 
   const closeComposer = useCallback(() => {
     if (publishBusyRef.current) return;
     player.pause();
-    discardUpload(uploadJobId);
     setVisible(false);
     setAsset(null);
     selectedAssetRef.current = null;
@@ -153,8 +166,8 @@ export default function NativeClipShareButton({ onPublished }: Props) {
     setUploadJobId(null);
     setError(null);
     setPlayerError(null);
-    setUploadProgress(null);
-  }, [player, uploadJobId]);
+    setPreparationProgress(null);
+  }, [player]);
 
   const validationError = asset
     ? getClipVideoValidationError({
@@ -189,19 +202,14 @@ export default function NativeClipShareButton({ onPublished }: Props) {
     publishBusyRef.current = true;
     setBusy(true);
     setError(null);
-    setUploadProgress(0);
+    setPreparationProgress(null);
     try {
-      await publishNativeSurfacePost({
+      await enqueueNativeClipUpload({
+        id: uploadJobId,
         authorId,
         asset: selected,
-        surface: "clips",
-        text: caption,
-        clipUploadJobId: uploadJobId,
-        onUploadProgress: (bytesSent, bytesTotal) => {
-          if (bytesTotal > 0) {
-            setUploadProgress(Math.min(100, Math.floor((bytesSent / bytesTotal) * 100)));
-          }
-        },
+        caption,
+        onPreparationProgress: setPreparationProgress,
       });
       player.pause();
       setVisible(false);
@@ -209,16 +217,15 @@ export default function NativeClipShareButton({ onPublished }: Props) {
       selectedAssetRef.current = null;
       setCaption("");
       setUploadJobId(null);
-      setUploadProgress(null);
-      onPublished();
-      Alert.alert("Clip posted", "Your Clip is now live.");
+      setPreparationProgress(null);
+      Alert.alert("Clip upload started", "You can follow its progress in Clips.");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The Clip could not be posted. Try again.");
     } finally {
       publishBusyRef.current = false;
       setBusy(false);
     }
-  }, [caption, onPublished, player, playerError, session?.user.id, uploadJobId]);
+  }, [caption, player, playerError, session?.user.id, uploadJobId]);
 
   const canPost = !!asset && !validationError && !playerError && !!session?.user.id && !busy;
 
@@ -299,10 +306,14 @@ export default function NativeClipShareButton({ onPublished }: Props) {
               value={caption}
             />
             {error ? <Text accessibilityRole="alert" style={styles.errorText}>{error}</Text> : null}
-            {busy && uploadProgress !== null ? (
+            {busy ? (
               <View accessibilityLiveRegion="polite" style={styles.progressRow}>
                 <ActivityIndicator color="#dce9f8" size="small" />
-                <Text style={styles.progressText}>Uploading your Clip… {uploadProgress}%</Text>
+                <Text style={styles.progressText}>
+                  {preparationProgress === null
+                    ? "Preparing your video…"
+                    : `Compressing video… ${preparationProgress}%`}
+                </Text>
               </View>
             ) : null}
           </View>

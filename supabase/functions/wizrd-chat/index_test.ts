@@ -137,6 +137,9 @@ Deno.test("behavior policy establishes WiZrd identity and response discipline", 
       "Never agree with an incorrect claim",
       "Never introduce yourself as ChatGPT, GPT-4",
       "Only disclose specific provider or model information",
+      "standalone, ready-to-use piece of text",
+      '<wizrd-copy type="message" title="Birthday wish">',
+      "never show or explain the block tags to the user",
     ]
   ) {
     if (!prompt.includes(required)) {

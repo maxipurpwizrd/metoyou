@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -13,7 +13,6 @@ import {
   TextInput,
   View,
 } from "react-native";
-import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as ImagePicker from "expo-image-picker";
 import { manipulateAsync, SaveFormat } from "expo-image-manipulator";
 import { LinearGradient } from "expo-linear-gradient";
@@ -21,27 +20,35 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import type { ReactNode } from "react";
 import { nativeSupabase } from "../lib/supabase";
+import {
+  getMyNativeProfile,
+  isNativeUsernameTaken,
+  updateMyNativeProfile,
+  type NativePrivateProfile,
+} from "../lib/profile";
 import { useNativeAuth } from "../contexts/NativeAuthProvider";
 import { useNativeEntitlement } from "../contexts/NativeEntitlementProvider";
-import { DEFAULT_LANGUAGE, normalizeLanguage, type AppLanguage } from "../../lib/i18n";
-import type { NativeProfile } from "../lib/profile";
-import { NATIVE_THEME_COLORS, NATIVE_THEME_OPTIONS, NATIVE_TYPE_SCALE, useNativeTheme } from "../contexts/NativeThemeProvider";
+import { DEFAULT_LANGUAGE, type AppLanguage } from "../../lib/i18n";
+import {
+  NATIVE_STANDARD_THEME_OPTION,
+  NATIVE_THEME_COLORS,
+  NATIVE_THEME_OPTIONS,
+  NATIVE_TYPE_SCALE,
+  useNativeTheme,
+} from "../contexts/NativeThemeProvider";
 import NativeGlassSurface, { NATIVE_LIQUID_GLASS_PRESSED } from "./NativeGlassSurface";
 import NativeBlurBackdrop from "./NativeBlurBackdrop";
 import NativeHoldToConfirmDialog from "./NativeHoldToConfirmDialog";
 import { NativeSettingsSkeleton } from "./NativeScreenSkeletons";
-import {
-  getNativePushRegistrationStatus,
-  NATIVE_PUSH_REGISTRATION_STAGES,
-  subscribeToNativePushRegistrationStatus,
-  type NativePushRegistrationStatus,
-} from "../lib/pushRegistration";
+import NativeErrorNotice from "./NativeErrorNotice";
+import NativeSettingsSelector from "./NativeSettingsSelector";
+import { deleteNativeR2Media, uploadNativeR2Media } from "../lib/r2MediaUpload";
+import { readNativeDeviceLanguage, writeNativeDeviceLanguage } from "../lib/nativeDevicePreferences";
+import { getNativeErrorMessage, getNativeErrorPresentation, reportNativeError } from "../lib/nativeErrorPresentation";
 
 type EditField = "name" | "username" | "picture" | null;
-type ProfileSettings = NativeProfile & {
+type ProfileSettings = NativePrivateProfile & {
   first_name?: string | null;
-  is_admin?: boolean | null;
-  language?: string | null;
 };
 
 const LANGUAGE_OPTIONS: Array<{ value: AppLanguage; label: string; helper: string }> = [
@@ -49,14 +56,6 @@ const LANGUAGE_OPTIONS: Array<{ value: AppLanguage; label: string; helper: strin
   { value: "en-street", label: "Street Slang", helper: "MeToYou street style" },
   { value: "fr-fr", label: "French", helper: "Français" },
 ];
-
-const PUSH_REGISTRATION_LABELS: Record<NativePushRegistrationStatus["state"], string> = {
-  checking: "Checking",
-  registered: "Registered",
-  "permission-denied": "Permission needed",
-  unsupported: "Unavailable",
-  failed: "Registration failed",
-};
 
 function decodeBase64(value: string) {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -88,21 +87,25 @@ export default function NativeSettingsScreen() {
   const userId = session?.user.id;
   const [profile, setProfile] = useState<ProfileSettings | null>(null);
   const [loading, setLoading] = useState(true);
-  const [screenError, setScreenError] = useState<string | null>(null);
+  const [screenError, setScreenError] = useState<unknown | null>(null);
   const [editField, setEditField] = useState<EditField>(null);
   const [editValue, setEditValue] = useState("");
   const [saving, setSaving] = useState(false);
   const [language, setLanguage] = useState<AppLanguage>(DEFAULT_LANGUAGE);
+  const [languageSaving, setLanguageSaving] = useState(false);
+  const [expandedSelector, setExpandedSelector] = useState<"language" | "appearance" | null>(null);
   const [supportOpen, setSupportOpen] = useState(false);
   const [supportDescription, setSupportDescription] = useState("");
   const [supportBusy, setSupportBusy] = useState(false);
   const [supportMessage, setSupportMessage] = useState<string | null>(null);
   const [logoutOpen, setLogoutOpen] = useState(false);
-  const [pushRegistrationStatus, setPushRegistrationStatus] = useState(getNativePushRegistrationStatus);
+  const profileLoadVersion = useRef(0);
 
-  useEffect(() => subscribeToNativePushRegistrationStatus(setPushRegistrationStatus), []);
-
-  const isVibesPro = entitlement.status === "vibesPro";
+  const displayThemeOptions = accountCanUseBlueSky
+    ? [NATIVE_STANDARD_THEME_OPTION, ...NATIVE_THEME_OPTIONS]
+    : [NATIVE_STANDARD_THEME_OPTION];
+  const showDisplayOptions =
+    accountCanUseBlueSky || (theme !== "standard" && entitlement.status !== "free");
   const firstName =
     profile?.first_name ??
     (typeof session?.user.user_metadata.first_name === "string" ? session.user.user_metadata.first_name : "") ??
@@ -110,34 +113,63 @@ export default function NativeSettingsScreen() {
   const displayName = firstName || profile?.username || session?.user.email?.split("@")[0] || "MeToYou member";
 
   const loadProfile = useCallback(async () => {
-    if (!userId) return;
-    setLoading(true);
+    const requestVersion = ++profileLoadVersion.current;
     setScreenError(null);
-    try {
-      const { data, error } = await nativeSupabase
-        .from("profiles")
-        .select("*")
-        .eq("id", userId)
-        .maybeSingle();
-      if (error) throw error;
-      if (!data) throw new Error("Your profile could not be found.");
-      setProfile(data as ProfileSettings);
-      const storedLanguage = await AsyncStorage.getItem("metoyou-language");
-      setLanguage(normalizeLanguage(
-        storedLanguage ??
-        (typeof data.language === "string" ? data.language : undefined) ??
-        (typeof session?.user.user_metadata.language === "string" ? session.user.user_metadata.language : undefined),
-      ));
-    } catch (cause) {
-      setScreenError(cause instanceof Error ? cause.message : "Could not load settings.");
-    } finally {
+    if (!userId) {
+      setProfile(null);
       setLoading(false);
+      return;
     }
-  }, [session?.user.user_metadata.language, userId]);
+    setLoading(true);
+    try {
+      const data = await getMyNativeProfile();
+      if (!data) throw new Error("Your profile could not be found.");
+      if (profileLoadVersion.current !== requestVersion) return;
+      setProfile({
+        ...data,
+        first_name: typeof session?.user.user_metadata.first_name === "string"
+          ? session.user.user_metadata.first_name
+          : null,
+      });
+    } catch (cause) {
+      if (profileLoadVersion.current === requestVersion) {
+        setScreenError(cause);
+      }
+    } finally {
+      if (profileLoadVersion.current === requestVersion) setLoading(false);
+    }
+  }, [session?.user.user_metadata.first_name, userId]);
 
   useEffect(() => {
+    setProfile(null);
     void loadProfile();
+    return () => {
+      profileLoadVersion.current += 1;
+    };
   }, [loadProfile]);
+
+  useEffect(() => {
+    let active = true;
+    const fallbackLanguage = typeof session?.user.user_metadata.language === "string"
+      ? session.user.user_metadata.language
+      : DEFAULT_LANGUAGE;
+    void readNativeDeviceLanguage(fallbackLanguage)
+      .then((storedLanguage) => {
+        if (active) setLanguage(storedLanguage);
+      })
+      .catch((cause: unknown) => {
+        if (active) {
+          Alert.alert(
+            "Could not load language preference",
+            getNativeErrorMessage(cause),
+          );
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [session?.user.id, session?.user.user_metadata.language]);
 
   const openBlockedUsers = () => {
     router.push("/(app)/settings/blocked-users");
@@ -163,29 +195,24 @@ export default function NativeSettingsScreen() {
     if (!profile || !session || !editValue.trim()) throw new Error("Enter a username before saving.");
     const username = editValue.trim();
     if (username === profile.username) return;
-    const { data: existing, error: lookupError } = await nativeSupabase
-      .from("profiles")
-      .select("id")
-      .eq("username", username)
-      .maybeSingle();
-    if (lookupError) throw lookupError;
-    if (existing && existing.id !== profile.id) throw new Error("That username is already taken.");
+    if (await isNativeUsernameTaken(username, profile.id)) {
+      throw new Error("That username is already taken.");
+    }
 
     const previousUsername = profile.username;
     const { error: metadataError } = await nativeSupabase.auth.updateUser({
       data: { ...session.user.user_metadata, username },
     });
     if (metadataError) throw metadataError;
-    const { error: updateError } = await nativeSupabase
-      .from("profiles")
-      .update({ username })
-      .eq("id", profile.id);
-    if (updateError) {
+    try {
+      await updateMyNativeProfile({ username });
+    } catch (updateError) {
       const { error: rollbackError } = await nativeSupabase.auth.updateUser({
         data: { ...session.user.user_metadata, username: previousUsername },
       });
       if (rollbackError) {
-        throw new Error(`${updateError.message}. The account username could not be rolled back: ${rollbackError.message}`);
+        const message = updateError instanceof Error ? updateError.message : "The username could not be saved.";
+        throw new Error(`${message}. The account username could not be rolled back: ${rollbackError.message}`);
       }
       throw updateError;
     }
@@ -194,11 +221,7 @@ export default function NativeSettingsScreen() {
 
   const saveProfilePicture = async (pictureUrl: string | null) => {
     if (!profile) throw new Error("Your profile is not ready.");
-    const { error } = await nativeSupabase
-      .from("profiles")
-      .update({ profile_pic: pictureUrl })
-      .eq("id", profile.id);
-    if (error) throw error;
+    await updateMyNativeProfile({ profile_pic: pictureUrl });
     setProfile({ ...profile, profile_pic: pictureUrl });
   };
 
@@ -225,28 +248,28 @@ export default function NativeSettingsScreen() {
         { base64: true, compress: 0.82, format: SaveFormat.JPEG },
       );
       if (!image.base64) throw new Error("The selected photo could not be processed.");
-      const path = `${profile.id}/${Date.now()}-${Math.random().toString(36).slice(2)}.jpg`;
-      const storage = nativeSupabase.storage.from("profile-pictures");
-      const { error: uploadError } = await storage.upload(path, decodeBase64(image.base64), {
+      const url = await uploadNativeR2Media({
+        category: "profile-image",
         contentType: "image/jpeg",
-        upsert: false,
+        base64: image.base64,
       });
-      if (uploadError) throw uploadError;
-      const url = storage.getPublicUrl(path).data.publicUrl;
       try {
         await saveProfilePicture(url);
       } catch (cause) {
-        const { error: cleanupError } = await storage.remove([path]);
-        if (cleanupError) {
+        try {
+          await deleteNativeR2Media(url);
+        } catch (cleanupCause) {
           throw new Error(
-            `Could not save the profile picture: ${cause instanceof Error ? cause.message : "Unknown error"}. The uploaded file could not be removed: ${cleanupError.message}`,
+            `Could not save the profile picture: ${cause instanceof Error ? cause.message : "Unknown error"}. The uploaded file could not be removed: ${cleanupCause instanceof Error ? cleanupCause.message : "Unknown cleanup error"}`,
           );
         }
         throw cause;
       }
       setEditField(null);
     } catch (cause) {
-      Alert.alert("Could not update profile picture", cause instanceof Error ? cause.message : "Please try again.");
+      const presentation = getNativeErrorPresentation(cause);
+      reportNativeError(cause);
+      Alert.alert(presentation.title, presentation.message);
     } finally {
       setSaving(false);
     }
@@ -259,7 +282,9 @@ export default function NativeSettingsScreen() {
       await saveProfilePicture(null);
       setEditField(null);
     } catch (cause) {
-      Alert.alert("Could not remove profile picture", cause instanceof Error ? cause.message : "Please try again.");
+      const presentation = getNativeErrorPresentation(cause);
+      reportNativeError(cause);
+      Alert.alert(presentation.title, presentation.message);
     } finally {
       setSaving(false);
     }
@@ -273,41 +298,27 @@ export default function NativeSettingsScreen() {
       else await saveUsername();
       setEditField(null);
     } catch (cause) {
-      Alert.alert("Could not save changes", cause instanceof Error ? cause.message : "Please try again.");
+      const presentation = getNativeErrorPresentation(cause);
+      reportNativeError(cause);
+      Alert.alert(presentation.title, presentation.message);
     } finally {
       setSaving(false);
     }
   };
 
   const saveLanguage = async (nextLanguage: AppLanguage) => {
-    if (!profile || !session) return;
-    setSaving(true);
-    const previousLanguage = normalizeLanguage(profile.language ?? session.user.user_metadata.language);
+    const previousLanguage = language;
+    setLanguage(nextLanguage);
+    setLanguageSaving(true);
     try {
-      const { error: metadataError } = await nativeSupabase.auth.updateUser({
-        data: { ...session.user.user_metadata, language: nextLanguage },
-      });
-      if (metadataError) throw metadataError;
-      const { error: profileError } = await nativeSupabase
-        .from("profiles")
-        .update({ language: nextLanguage })
-        .eq("id", profile.id);
-      if (profileError) {
-        const { error: rollbackError } = await nativeSupabase.auth.updateUser({
-          data: { ...session.user.user_metadata, language: previousLanguage },
-        });
-        if (rollbackError) {
-          throw new Error(`${profileError.message}. The account language could not be rolled back: ${rollbackError.message}`);
-        }
-        throw profileError;
-      }
-      await AsyncStorage.setItem("metoyou-language", nextLanguage);
-      setLanguage(nextLanguage);
-      setProfile({ ...profile, language: nextLanguage });
+      await writeNativeDeviceLanguage(nextLanguage);
     } catch (cause) {
-      Alert.alert("Could not save language", cause instanceof Error ? cause.message : "Please try again.");
+      setLanguage(previousLanguage);
+      const presentation = getNativeErrorPresentation(cause);
+      reportNativeError(cause);
+      Alert.alert(presentation.title, presentation.message);
     } finally {
-      setSaving(false);
+      setLanguageSaving(false);
     }
   };
 
@@ -332,7 +343,7 @@ export default function NativeSettingsScreen() {
       setSupportDescription("");
       setSupportMessage("Thanks. Your report was sent.");
     } catch (cause) {
-      setSupportMessage(cause instanceof Error ? cause.message : "Could not send your report.");
+      setSupportMessage(getNativeErrorMessage(cause));
     } finally {
       setSupportBusy(false);
     }
@@ -350,7 +361,9 @@ export default function NativeSettingsScreen() {
       }
     } catch (cause) {
       setSaving(false);
-      Alert.alert("Could not sign out", cause instanceof Error ? cause.message : "Please try again.");
+      const presentation = getNativeErrorPresentation(cause);
+      reportNativeError(cause);
+      Alert.alert(presentation.title, presentation.message);
     }
   };
 
@@ -389,32 +402,6 @@ export default function NativeSettingsScreen() {
     </Pressable>
   );
 
-  if (loading && !profile) {
-    return (
-      <LinearGradient colors={NATIVE_THEME_COLORS[theme].background} style={styles.root}>
-        <SafeAreaView edges={["top", "bottom"]} style={styles.safeArea}>
-          <NativeGlassSurface enabled={isLiquidGlass} style={[styles.header, isBlueSky && styles.blueSkyHeader, { borderBottomColor: colors.border, backgroundColor: isLiquidGlass ? "transparent" : colors.surface }]}>
-            <Pressable
-              accessibilityLabel="Go back"
-              onPress={() => router.replace("/(app)/(tabs)/profile")}
-              style={[styles.backButton, isBlueSky && styles.blueSkyControl, { borderColor: colors.border, backgroundColor: colors.control }]}
-            >
-              <Text style={[styles.backButtonText, { color: colors.text }]}>‹</Text>
-            </Pressable>
-            <View style={styles.headerCopy}>
-              <Text style={[styles.headerOverline, { color: colors.muted }]}>ACCOUNT</Text>
-              <Text style={[styles.headerTitle, { color: colors.text }]}>Settings</Text>
-            </View>
-            <View style={styles.headerSpacer} />
-          </NativeGlassSurface>
-          <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
-            <NativeSettingsSkeleton />
-          </ScrollView>
-        </SafeAreaView>
-      </LinearGradient>
-    );
-  }
-
   return (
     <LinearGradient
       colors={NATIVE_THEME_COLORS[theme].background}
@@ -441,73 +428,31 @@ export default function NativeSettingsScreen() {
         >
           {entitlement.status === "error" ? (
             <View style={[styles.errorCard, isBlueSky && styles.blueSkyOption, { borderColor: colors.border, backgroundColor: colors.surface }]}>
-              <Text style={[styles.errorText, { color: colors.text }]}>VibesPro status could not be checked: {entitlement.error.message}</Text>
+              <Text style={[styles.errorText, { color: colors.text }]}>{getNativeErrorMessage(entitlement.error)}</Text>
               <Pressable onPress={() => void refreshEntitlement()} style={[styles.retryButton, { backgroundColor: colors.control }]}>
                 <Text style={[styles.retryText, { color: colors.text }]}>Retry account status</Text>
               </Pressable>
             </View>
           ) : null}
-          {screenError ? (
-            <View style={[styles.errorCard, isBlueSky && styles.blueSkyOption, { borderColor: colors.border, backgroundColor: colors.surface }]}>
-              <Text style={[styles.errorText, { color: colors.text }]}>{screenError}</Text>
-              <Pressable onPress={() => void loadProfile()} style={[styles.retryButton, { backgroundColor: colors.control }]}>
-                <Text style={[styles.retryText, { color: colors.text }]}>Try again</Text>
-              </Pressable>
-            </View>
-          ) : null}
+          {screenError ? <NativeErrorNotice compact error={screenError} onRetry={() => void loadProfile()} /> : null}
 
-          {entitlement.status === "free" ? (
-            <View style={[styles.upgradeCard, { borderColor: colors.border, backgroundColor: colors.surface }]}>
-              <Text style={[styles.upgradeOverline, { color: colors.accent }]}>VIBESPRO</Text>
-              <Text style={[styles.upgradeTitle, { color: colors.text }]}>Unlock your premium profile</Text>
-              <Text style={[styles.upgradeBody, { color: colors.muted }]}>Bring your profile to life with the VibesPro experience.</Text>
-              <Pressable
-                onPress={() => Alert.alert("VibesPro", "VibesPro upgrades are not available in the native app yet.")}
-                style={[styles.upgradeButton, { borderColor: colors.border, backgroundColor: colors.control }]}
-              >
-                <Text style={[styles.upgradeButtonText, { color: colors.text }]}>Explore VibesPro</Text>
-              </Pressable>
-            </View>
-          ) : null}
-
-          {section("Profile", "YOUR ACCOUNT", (
-            <>
-              {row("👤", "Name", displayName, () => openEdit("name"))}
-              {row("@", "Username", `@${profile?.username ?? ""}`, () => openEdit("username"))}
-              {row("🖼", "Profile picture", profile?.profile_pic ? "A profile picture is set" : "Add a profile picture", () => openEdit("picture"))}
-            </>
-          ))}
-
-          {section("Privacy", "WHO YOU CONNECT WITH", (
-            row("⊘", "Blocked users", "Review and unblock accounts", openBlockedUsers)
-          ))}
-
-          {section("Security", "ACCOUNT ACCESS", (
-            <>
-              <View style={[styles.infoRow, { borderColor: colors.border }]}>
-                <View style={[styles.rowIcon, { backgroundColor: colors.control, borderColor: colors.border }]}><Text style={[styles.rowIconText, { color: colors.text }]}>✉</Text></View>
-                <View style={styles.rowText}>
-                    <Text style={[styles.rowTitle, { color: colors.text }]}>Email address</Text>
-                    <Text style={[styles.rowDetail, { color: colors.muted }]}>{session?.user.email ?? "No email available"}</Text>
-                </View>
-              </View>
-              <View style={[styles.infoRow, { borderColor: colors.border }]}>
-                <View style={[styles.rowIcon, { backgroundColor: colors.control, borderColor: colors.border }]}><Text style={[styles.rowIconText, { color: colors.text }]}>🔒</Text></View>
-                <View style={styles.rowText}>
-                  <Text style={[styles.rowTitle, { color: colors.text }]}>Password</Text>
-                  <Text style={[styles.rowDetail, { color: colors.muted }]}>Password changes are managed through your account sign-in.</Text>
-                </View>
-              </View>
-            </>
-          ))}
-
-          {section("Language", "APP LANGUAGE", (
+          {section("Language", "DEVICE LANGUAGE", (
             <View style={styles.optionList}>
-              {LANGUAGE_OPTIONS.map((option) => (
+              <NativeSettingsSelector
+                colors={colors}
+                expanded={expandedSelector === "language"}
+                onToggle={() => setExpandedSelector((current) => current === "language" ? null : "language")}
+                selectedValue={LANGUAGE_OPTIONS.find((option) => option.value === language)?.label ?? "Basic English"}
+                title="Language"
+              >
+              {expandedSelector === "language" ? LANGUAGE_OPTIONS.map((option) => (
                 <Pressable
                   key={option.value}
-                  disabled={saving}
-                  onPress={() => void saveLanguage(option.value)}
+                  disabled={languageSaving}
+                  onPress={() => {
+                    setExpandedSelector(null);
+                    void saveLanguage(option.value);
+                  }}
                   style={[
                     styles.languageOption,
                     isBlueSky && styles.blueSkyOption,
@@ -522,21 +467,31 @@ export default function NativeSettingsScreen() {
                   </View>
                   <Text style={[styles.radio, language === option.value && styles.radioSelected]}>{language === option.value ? "●" : "○"}</Text>
                 </Pressable>
-              ))}
-              <Text style={[styles.note, { color: colors.muted }]}>
-                Your selection is saved on this device for your VibesPro account. Native screen translations are still being added.
-              </Text>
+              )) : null}
+              </NativeSettingsSelector>
+              <Text style={[styles.note, { color: colors.muted }]}>Saved on this device. Native screen translations are still being added.</Text>
             </View>
           ))}
 
-          {accountCanUseBlueSky ? section("Display", "APPEARANCE", (
+          {showDisplayOptions ? section("Display", "APPEARANCE", (
             <View style={styles.optionList}>
-              {NATIVE_THEME_OPTIONS.map((option) => (
+              <NativeSettingsSelector
+                colors={colors}
+                expanded={expandedSelector === "appearance"}
+                onToggle={() => setExpandedSelector((current) => current === "appearance" ? null : "appearance")}
+                selectedValue={NATIVE_THEME_OPTIONS.find((option) => option.value === theme)?.label ?? "Standard"}
+                title="Appearance"
+              >
+              {expandedSelector === "appearance" ? displayThemeOptions.map((option) => (
                 <Pressable
                   key={option.value}
                   accessibilityRole="radio"
                   accessibilityState={{ checked: theme === option.value }}
-                  onPress={() => void setTheme(option.value).catch((cause: unknown) => Alert.alert("Theme could not be saved", cause instanceof Error ? cause.message : "Please try again."))}
+                  onPress={() => void setTheme(option.value).then(() => setExpandedSelector(null)).catch((cause: unknown) => {
+                    const presentation = getNativeErrorPresentation(cause);
+                    reportNativeError(cause);
+                    Alert.alert(presentation.title, presentation.message);
+                  })}
                   style={[
                     styles.languageOption,
                     {
@@ -554,36 +509,76 @@ export default function NativeSettingsScreen() {
                     <Text style={[styles.rowDetail, { color: colors.muted }]}>
                       {theme === option.value
                         ? "Current theme"
-                        : option.value === "white"
-                          ? "Bright and minimal"
-                          : "Colorful app theme"}
+                        : option.value === "standard"
+                          ? "Default appearance"
+                          : option.value === "white"
+                            ? "Bright and minimal"
+                            : "Colorful app theme"}
                     </Text>
                   </View>
                   <Text style={[styles.radio, { color: colors.accent }]}>
                     {theme === option.value ? "●" : "○"}
                   </Text>
                 </Pressable>
-              ))}
+              )) : null}
+              </NativeSettingsSelector>
+              {!accountCanUseBlueSky && theme !== "standard" ? <Text style={[styles.note, { color: colors.muted }]}>Your saved premium appearance remains visible while account access cannot be confirmed. Premium themes require confirmed access.</Text> : null}
             </View>
           )) : null}
 
-          {section("Notifications", "DEVICE ALERTS", (
-            <View style={styles.notificationRow}>
-              <View style={styles.rowText}>
-                <Text style={[styles.rowTitle, { color: colors.text }]}>Push notifications</Text>
-                <Text style={[styles.rowDetail, { color: colors.muted }]}>{pushRegistrationStatus.detail}</Text>
-                <View style={styles.notificationDiagnostics}>
-                  {NATIVE_PUSH_REGISTRATION_STAGES.map(({ key, label }) => (
-                    <Text key={key} style={[styles.rowDetail, { color: colors.muted }]}>
-                      {label}: {pushRegistrationStatus.stages[key]?.detail ?? "Not run"}
-                    </Text>
-                  ))}
-                </View>
-              </View>
-              <Text style={[styles.unavailableTag, { borderColor: colors.border, color: colors.text, backgroundColor: colors.control }]}>
-                {PUSH_REGISTRATION_LABELS[pushRegistrationStatus.state]}
-              </Text>
+          {entitlement.status === "free" ? (
+            <View style={[styles.upgradeCard, { borderColor: colors.border, backgroundColor: colors.surface }]}>
+              <Text style={[styles.upgradeOverline, { color: colors.accent }]}>VIBESPRO</Text>
+              <Text style={[styles.upgradeTitle, { color: colors.text }]}>Unlock your premium profile</Text>
+              <Text style={[styles.upgradeBody, { color: colors.muted }]}>Bring your profile to life with the VibesPro experience.</Text>
+              <Pressable
+                onPress={() => Alert.alert("VibesPro", "VibesPro upgrades are not available in the native app yet.")}
+                style={[styles.upgradeButton, { borderColor: colors.border, backgroundColor: colors.control }]}
+              >
+                <Text style={[styles.upgradeButtonText, { color: colors.text }]}>Explore VibesPro</Text>
+              </Pressable>
             </View>
+          ) : null}
+
+          {loading && !profile ? <NativeSettingsSkeleton /> : profile ? (
+            <>
+              {section("Profile", "YOUR ACCOUNT", (
+                <>
+                  {row("👤", "Name", displayName, () => openEdit("name"))}
+                  {row("@", "Username", `@${profile.username}`, () => openEdit("username"))}
+                  {row("🖼", "Profile picture", profile.profile_pic ? "A profile picture is set" : "Add a profile picture", () => openEdit("picture"))}
+                </>
+              ))}
+
+              {section("Privacy", "WHO YOU CONNECT WITH", (
+                row("⊘", "Blocked users", "Review and unblock accounts", openBlockedUsers)
+              ))}
+
+              {section("Security", "ACCOUNT ACCESS", (
+                <>
+                  <View style={[styles.infoRow, { borderColor: colors.border }]}>
+                    <View style={[styles.rowIcon, { backgroundColor: colors.control, borderColor: colors.border }]}><Text style={[styles.rowIconText, { color: colors.text }]}>✉</Text></View>
+                    <View style={styles.rowText}>
+                      <Text style={[styles.rowTitle, { color: colors.text }]}>Email address</Text>
+                      <Text style={[styles.rowDetail, { color: colors.muted }]}>{session?.user.email ?? "No email available"}</Text>
+                    </View>
+                  </View>
+                  <View style={[styles.infoRow, { borderColor: colors.border }]}>
+                    <View style={[styles.rowIcon, { backgroundColor: colors.control, borderColor: colors.border }]}><Text style={[styles.rowIconText, { color: colors.text }]}>🔒</Text></View>
+                    <View style={styles.rowText}>
+                      <Text style={[styles.rowTitle, { color: colors.text }]}>Password</Text>
+                      <Text style={[styles.rowDetail, { color: colors.muted }]}>Password changes are managed through your account sign-in.</Text>
+                    </View>
+                  </View>
+                </>
+              ))}
+            </>
+          ) : null}
+
+          {section("Notifications", "DEVICE ALERTS", (
+            row("🔔", "Notification preferences", "Choose which alerts you receive", () => {
+              router.push("/(app)/settings/notifications");
+            })
           ))}
 
           {section("Help & support", "WE’RE HERE TO HELP", (
@@ -600,7 +595,6 @@ export default function NativeSettingsScreen() {
                 <Text style={styles.rowTitle}>App version</Text>
                 <Text style={styles.versionTag}>1.0.0 · Native</Text>
               </View>
-              {profile?.is_admin ? row("▦", "Admin dashboard", "Administration tools are web-only", () => Alert.alert("Admin dashboard", "The admin dashboard is not available in the native app.")) : null}
             </>
           ))}
 
@@ -708,7 +702,6 @@ export default function NativeSettingsScreen() {
 const styles = StyleSheet.create({
   root: { flex: 1 },
   safeArea: { flex: 1 },
-  loadingScreen: { flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: "#05070b" },
   header: { minHeight: 68, flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 14, borderBottomWidth: 1, borderBottomColor: "#252a33", backgroundColor: "rgba(5,7,11,0.92)" },
   blueSkyHeader: { borderBottomColor: "#3478bd", backgroundColor: "rgba(6,26,58,0.94)" },
   backButton: { width: 42, height: 42, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: "#353b46", borderRadius: 15, backgroundColor: "#151a22" },
@@ -744,19 +737,18 @@ const styles = StyleSheet.create({
   rowText: { flex: 1, gap: 3 },
   rowTitle: { ...NATIVE_TYPE_SCALE.body, color: "#ffffff", fontWeight: "700" },
   rowDetail: { color: "#ffffff", fontSize: 11, lineHeight: 16 },
-  notificationDiagnostics: { gap: 2, marginTop: 4 },
   rowArrow: { color: "#ffffff", fontSize: 24 },
   pressed: { opacity: 0.7, backgroundColor: "#252b35" },
   optionList: { gap: 7 },
   languageOption: { minHeight: 58, flexDirection: "row", alignItems: "center", paddingHorizontal: 12, borderWidth: 1, borderColor: "#303743", borderRadius: 17, backgroundColor: "#171c25" },
+  preferenceSelector: { minHeight: 58, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 12, borderWidth: 1, borderRadius: 17 },
+  selectorChevron: { width: 24, textAlign: "center", fontSize: 24, fontWeight: "700" },
   selectedLanguage: { borderColor: "#ffffff", backgroundColor: "#252b35" },
   blueSkySelectedOption: { borderColor: "#54b8ff", backgroundColor: "#155192" },
   languageCopy: { flex: 1, gap: 3 },
   radio: { color: "#ffffff", fontSize: 19 },
   radioSelected: { color: "#ffffff" },
   note: { color: "#ffffff", fontSize: 11, lineHeight: 16 },
-  notificationRow: { minHeight: 58, flexDirection: "row", alignItems: "flex-start", gap: 10, paddingHorizontal: 10 },
-  unavailableTag: { overflow: "hidden", paddingHorizontal: 9, paddingVertical: 6, borderWidth: 1, borderColor: "#454b55", borderRadius: 99, color: "#ffffff", backgroundColor: "#252b35", fontSize: 9, fontWeight: "800" },
   versionRow: { minHeight: 50, flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 10 },
   versionTag: { overflow: "hidden", paddingHorizontal: 10, paddingVertical: 6, borderWidth: 1, borderColor: "#454b55", borderRadius: 99, color: "#ffffff", backgroundColor: "#252b35", fontSize: 10, fontWeight: "800" },
   logoutButton: { minHeight: 50, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: "#454b55", borderRadius: 17, backgroundColor: "#252b35" },

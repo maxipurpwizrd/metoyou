@@ -2,6 +2,7 @@ import React from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createNativeWizrdCodeBlockRenderer } from "./NativeWizrdCodeBlock";
+import WizrdAssistantMessage from "./WizrdAssistantMessage";
 import WizrdCopyButton from "./WizrdCopyButton";
 
 const mocks = vi.hoisted(() => ({
@@ -17,6 +18,14 @@ vi.mock("lucide-react-native", async () => {
   const Icon = ({ color }: { color?: string }) =>
     React.createElement("span", { style: { color } });
   return { Check: Icon, Copy: Icon };
+});
+
+vi.mock("react-native-markdown-display", async () => {
+  const React = await import("react");
+  return {
+    default: ({ children }: { children: React.ReactNode }) =>
+      React.createElement("article", null, children),
+  };
 });
 
 vi.mock("react-native", async () => {
@@ -158,6 +167,74 @@ describe("WiZrd copy controls", () => {
     expect(response.length).toBeGreaterThan(10_000);
     expect(screen.getByRole("button", { name: "Copied assistant message" }))
       .toBeTruthy();
+  });
+
+  it("copies a structured response block with a specific accessible label", async () => {
+    render(
+      <WizrdCopyButton
+        color="#ffffff"
+        content="npm install"
+        kind="block"
+        mutedColor="#a1a1aa"
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Copy response block" }),
+      );
+    });
+
+    expect(mocks.setStringAsync).toHaveBeenCalledWith("npm install");
+    expect(screen.getByRole("button", { name: "Copied response block" }))
+      .toBeTruthy();
+  });
+
+  it("renders a structured copy block without exposing its markers", async () => {
+    render(
+      <WizrdAssistantMessage
+        canCopyBlocks
+        colors={colors}
+        content={
+          `Before.\n\n<wizrd-copy type="command" title="Install">\nnpm install\n</wizrd-copy>\n\nAfter.`
+        }
+      />,
+    );
+
+    expect(screen.getByText("Install")).toBeTruthy();
+    expect(screen.getByText("npm install")).toBeTruthy();
+    expect(screen.getByText("Before.")).toBeTruthy();
+    expect(screen.getByText("After.")).toBeTruthy();
+    expect(screen.queryByText(/<wizrd-copy/)).toBeNull();
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Copy command" }),
+      );
+    });
+    expect(mocks.setStringAsync).toHaveBeenCalledWith("npm install");
+  });
+
+  it("renders a birthday wish as a separately copyable message", async () => {
+    const birthdayWish =
+      "Happy birthday, Maya! I hope your day is full of joy and laughter.";
+    render(
+      <WizrdAssistantMessage
+        canCopyBlocks
+        colors={colors}
+        content={
+          `Here is a warm birthday wish:\n\n<wizrd-copy type="message" title="Birthday wish">\n${birthdayWish}\n</wizrd-copy>`
+        }
+      />,
+    );
+
+    expect(screen.getByText("Birthday wish")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy message" })).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
+    });
+
+    expect(mocks.setStringAsync).toHaveBeenCalledWith(birthdayWish);
+    expect(screen.getByRole("button", { name: "Copied message" })).toBeTruthy();
   });
 
   it("blocks duplicate taps while the clipboard operation is pending", async () => {

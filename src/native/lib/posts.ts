@@ -1,7 +1,6 @@
 import type { PostRecord } from "../../types/post";
 import { nativeSupabase } from "./supabase";
-
-const IMAGE_BUCKET = "posts-images";
+import { deleteNativeR2Media, uploadNativeR2Media } from "./r2MediaUpload";
 
 function decodeBase64(value: string) {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -30,16 +29,11 @@ export async function uploadNativeCommentAudio(input: {
   base64: string;
   mimeType: string;
 }) {
-  const extension =
-    input.mimeType.split("/")[1]?.split(/[;+]/)[0]?.replace(/[^a-z0-9-]/gi, "") || "m4a";
-  const path = `${input.authorId}/comments/${Date.now()}-${Math.random().toString(36).slice(2)}.${extension}`;
-  const { error } = await nativeSupabase.storage.from("post-audio").upload(
-    path,
-    decodeBase64(input.base64),
-    { contentType: input.mimeType, upsert: false },
-  );
-  if (error) throw error;
-  return nativeSupabase.storage.from("post-audio").getPublicUrl(path).data.publicUrl;
+  return uploadNativeR2Media({
+    category: "post-audio",
+    contentType: input.mimeType,
+    base64: input.base64,
+  });
 }
 
 export async function createNativePost(input: {
@@ -57,42 +51,39 @@ export async function createNativePost(input: {
 
   let imageUrl: string | null = null;
   let imageOriginalUrl: string | null = null;
-  const storage = nativeSupabase.storage.from(IMAGE_BUCKET);
-  const uploadedImagePaths: string[] = [];
+  const uploadedImageReferences: string[] = [];
   if (input.imageBase64) {
-    const imagePath = `${input.authorId}/${Date.now()}-${Math.random().toString(36).slice(2)}.jpg`;
-    const { error: uploadError } = await storage.upload(imagePath, decodeBase64(input.imageBase64), {
-        contentType: "image/jpeg",
-        upsert: false,
-      });
-    if (uploadError) throw uploadError;
-    uploadedImagePaths.push(imagePath);
-    imageUrl = storage.getPublicUrl(imagePath).data.publicUrl;
+    imageUrl = await uploadNativeR2Media({
+      category: "post-image",
+      contentType: "image/jpeg",
+      base64: input.imageBase64,
+    });
+    uploadedImageReferences.push(imageUrl);
 
     const originalBase64 = input.imageOriginalBase64 ?? input.imageBase64;
     const originalMimeType = input.imageOriginalMimeType ?? "image/jpeg";
     if (originalBase64 === input.imageBase64) {
       imageOriginalUrl = imageUrl;
     } else {
-      const extension =
-        originalMimeType.split("/")[1]?.split(/[;+]/)[0]?.replace(/[^a-z0-9-]/gi, "") || "jpg";
-      const originalPath = `${input.authorId}/${Date.now()}-${Math.random().toString(36).slice(2)}.${extension}`;
-      const { error: originalUploadError } = await storage.upload(
-        originalPath,
-        decodeBase64(originalBase64),
-        { contentType: originalMimeType, upsert: false },
-      );
-      if (originalUploadError) {
-        const { error: cleanupError } = await storage.remove(uploadedImagePaths);
-        if (cleanupError) {
+      try {
+        imageOriginalUrl = await uploadNativeR2Media({
+          category: "post-image",
+          contentType: originalMimeType,
+          base64: originalBase64,
+        });
+        uploadedImageReferences.push(imageOriginalUrl);
+      } catch (cause) {
+        try {
+          await Promise.all(uploadedImageReferences.map((reference) =>
+            deleteNativeR2Media(reference)
+          ));
+        } catch (cleanupCause) {
           throw new Error(
-            `Could not upload the original image: ${originalUploadError.message}. The optimized upload could not be removed: ${cleanupError.message}`,
+            `Could not upload the original image: ${cause instanceof Error ? cause.message : "Unknown error"}. The optimized upload could not be removed: ${cleanupCause instanceof Error ? cleanupCause.message : "Unknown cleanup error"}`,
           );
         }
-        throw originalUploadError;
+        throw cause;
       }
-      uploadedImagePaths.push(originalPath);
-      imageOriginalUrl = storage.getPublicUrl(originalPath).data.publicUrl;
     }
   }
 
@@ -115,11 +106,14 @@ export async function createNativePost(input: {
     .single();
 
   if (error) {
-    if (uploadedImagePaths.length > 0) {
-      const { error: cleanupError } = await storage.remove(uploadedImagePaths);
-      if (cleanupError) {
+    if (uploadedImageReferences.length > 0) {
+      try {
+        await Promise.all(uploadedImageReferences.map((reference) =>
+          deleteNativeR2Media(reference)
+        ));
+      } catch (cleanupCause) {
         throw new Error(
-          `Could not create the post: ${error.message}. Its uploaded images could not be removed: ${cleanupError.message}`,
+          `Could not create the post: ${error.message}. Its uploaded images could not be removed: ${cleanupCause instanceof Error ? cleanupCause.message : "Unknown cleanup error"}`,
         );
       }
     }

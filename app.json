@@ -8,6 +8,116 @@
       "package": "com.wizrd.metoyou",
       "softwareKeyboardLayoutMode": "resize",
       "googleServicesFile": "./google-services.json",
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "category": ["BROWSABLE", "DEFAULT"],
+          "data": [
+            {
+              "scheme": "https",
+              "host": "metoyouvibes.com",
+              "pathPrefix": "/posts/"
+            },
+            {
+              "scheme": "https",
+              "host": "www.metoyouvibes.com",
+              "pathPrefix": "/posts/"
+            },
+            {
+              "scheme": "http",
+              "host": "metoyouvibes.com",
+              "pathPrefix": "/posts/"
+            },
+            {
+              "scheme": "http",
+              "host": "www.metoyouvibes.com",
+              "pathPrefix": "/posts/"
+            }
+          ]
+        },
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "category": ["BROWSABLE", "DEFAULT"],
+          "data": [
+            {
+              "scheme": "https",
+              "host": "metoyouvibes.com",
+              "pathPrefix": "/profiles/"
+            },
+            {
+              "scheme": "https",
+              "host": "www.metoyouvibes.com",
+              "pathPrefix": "/profiles/"
+            },
+            {
+              "scheme": "http",
+              "host": "metoyouvibes.com",
+              "pathPrefix": "/profiles/"
+            },
+            {
+              "scheme": "http",
+              "host": "www.metoyouvibes.com",
+              "pathPrefix": "/profiles/"
+            }
+          ]
+        },
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "category": ["BROWSABLE", "DEFAULT"],
+          "data": [
+            {
+              "scheme": "https",
+              "host": "metoyouvibes.com",
+              "pathPrefix": "/clips/"
+            },
+            {
+              "scheme": "https",
+              "host": "www.metoyouvibes.com",
+              "pathPrefix": "/clips/"
+            },
+            {
+              "scheme": "http",
+              "host": "metoyouvibes.com",
+              "pathPrefix": "/clips/"
+            },
+            {
+              "scheme": "http",
+              "host": "www.metoyouvibes.com",
+              "pathPrefix": "/clips/"
+            }
+          ]
+        },
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "category": ["BROWSABLE", "DEFAULT"],
+          "data": [
+            {
+              "scheme": "https",
+              "host": "metoyouvibes.com",
+              "pathPrefix": "/flicks/"
+            },
+            {
+              "scheme": "https",
+              "host": "www.metoyouvibes.com",
+              "pathPrefix": "/flicks/"
+            },
+            {
+              "scheme": "http",
+              "host": "metoyouvibes.com",
+              "pathPrefix": "/flicks/"
+            },
+            {
+              "scheme": "http",
+              "host": "www.metoyouvibes.com",
+              "pathPrefix": "/flicks/"
+            }
+          ]
+        }
+      ],
       "adaptiveIcon": {
         "foregroundImage": "./src/assets/adaptive-foreground.png",
         "backgroundColor": "#000000"
@@ -62,6 +172,7 @@
       "expo-asset",
       "expo-notifications",
       "expo-video",
+      "react-native-compressor",
       [
         "@config-plugins/react-native-webrtc",
         {

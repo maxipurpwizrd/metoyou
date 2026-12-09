@@ -16,8 +16,7 @@ import {
 } from "react-native";
 import { LinearGradient } from "expo-linear-gradient";
 import { useRouter } from "expo-router";
-import { ArrowLeft, Menu, Plus, Send, X } from "lucide-react-native";
-import Markdown, { type RenderRules } from "react-native-markdown-display";
+import { ArrowLeft, Menu, Plus, Send, Square, X } from "lucide-react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { formatDisplayDate } from "../../lib/time";
 import { useNativeAuth } from "../contexts/NativeAuthProvider";
@@ -39,10 +38,11 @@ import {
 } from "../lib/wizrdStreaming";
 import {
   canCopyWizrdMessage,
+  getWizrdMessageCopyContent,
 } from "../lib/wizrdCopy";
 import NativeGlassSurface from "./NativeGlassSurface";
 import NativeHoldToConfirmDialog from "./NativeHoldToConfirmDialog";
-import { createNativeWizrdCodeBlockRenderer } from "./NativeWizrdCodeBlock";
+import WizrdAssistantMessage from "./WizrdAssistantMessage";
 import WizrdCopyButton from "./WizrdCopyButton";
 
 const WIZRD_ICON = require("../../assets/wizrd-icon.png");
@@ -134,6 +134,7 @@ export default function NativeWizrdChatScreen() {
   const drawerTranslateX = useRef(new Animated.Value(-drawerWidth)).current;
   const sendingRef = useRef(false);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const stopRequestedRef = useRef(false);
   const shouldAutoScrollRef = useRef(true);
   const scrollFrameRef = useRef<number | null>(null);
   const [conversationId, setConversationId] = useState<string | null>(null);
@@ -152,6 +153,7 @@ export default function NativeWizrdChatScreen() {
   const [conversationActionBusy, setConversationActionBusy] = useState(false);
   const [conversationActionError, setConversationActionError] = useState<string | null>(null);
   const [needsHistoryRecovery, setNeedsHistoryRecovery] = useState(false);
+  const [responseNotice, setResponseNotice] = useState<string | null>(null);
   const interruptedRequestRef = useRef<InterruptedRequest | null>(null);
 
   useEffect(() => {
@@ -166,28 +168,38 @@ export default function NativeWizrdChatScreen() {
     });
   }, []);
 
-  const loadConversation = useCallback(async () => {
+  const loadConversation = useCallback(async (
+    selectedConversationId?: string,
+  ): Promise<boolean> => {
     const requestId = ++historyRequestRef.current;
     setConversationId(null);
     setMessages([]);
     if (!userId) {
       setLoadingHistory(false);
       setError(authLoading ? null : "Sign in to chat with WiZrd.");
-      return;
+      return false;
     }
 
     setLoadingHistory(true);
     setError(null);
     try {
-      const { data: conversation, error: conversationError } = await nativeSupabase
-        .from("wizrd_conversations")
-        .select("id")
-        .eq("user_id", userId)
-        .order("updated_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
+      const { data: conversation, error: conversationError } =
+        selectedConversationId
+          ? await nativeSupabase
+            .from("wizrd_conversations")
+            .select("id")
+            .eq("id", selectedConversationId)
+            .eq("user_id", userId)
+            .maybeSingle()
+          : await nativeSupabase
+            .from("wizrd_conversations")
+            .select("id")
+            .eq("user_id", userId)
+            .order("updated_at", { ascending: false })
+            .limit(1)
+            .maybeSingle();
       if (conversationError) throw conversationError;
-      if (requestId !== historyRequestRef.current) return;
+      if (requestId !== historyRequestRef.current) return false;
 
       if (!conversation) {
         setConversationId(null);
@@ -196,7 +208,7 @@ export default function NativeWizrdChatScreen() {
         const interruptedRequest = interruptedRequestRef.current;
         if (interruptedRequest) setInput((current) => current || interruptedRequest.message);
         interruptedRequestRef.current = null;
-        return;
+        return true;
       }
       if (typeof conversation.id !== "string") {
         throw new Error("WiZrd conversation history contains an invalid conversation.");
@@ -209,7 +221,7 @@ export default function NativeWizrdChatScreen() {
         .eq("conversation_id", conversation.id)
         .order("created_at", { ascending: true });
       if (messagesError) throw messagesError;
-      if (requestId !== historyRequestRef.current) return;
+      if (requestId !== historyRequestRef.current) return false;
 
       const restoredMessages = (history ?? []).map(readHistoryMessage);
       const interruptedRequest = interruptedRequestRef.current;
@@ -226,9 +238,11 @@ export default function NativeWizrdChatScreen() {
       }
       setMessages(sortWizrdMessages(restoredMessages));
       setNeedsHistoryRecovery(false);
+      return true;
     } catch (cause) {
-      if (requestId !== historyRequestRef.current) return;
+      if (requestId !== historyRequestRef.current) return false;
       setError(cause instanceof Error ? cause.message : "Could not load WiZrd conversation history.");
+      return false;
     } finally {
       if (requestId === historyRequestRef.current) setLoadingHistory(false);
     }
@@ -468,6 +482,7 @@ export default function NativeWizrdChatScreen() {
     setMessages([]);
     setInput("");
     setError(null);
+    setResponseNotice(null);
     interruptedRequestRef.current = null;
     setLoadingHistory(true);
     closeConversationDrawer();
@@ -504,6 +519,7 @@ export default function NativeWizrdChatScreen() {
   }, [loadConversation]);
 
   useEffect(() => () => {
+    stopRequestedRef.current = false;
     streamAbortRef.current?.abort();
     if (scrollFrameRef.current !== null) cancelAnimationFrame(scrollFrameRef.current);
     if (suppressConversationPressTimerRef.current !== null) {
@@ -521,6 +537,7 @@ export default function NativeWizrdChatScreen() {
     setMessages([]);
     setInput("");
     setError(null);
+    setResponseNotice(null);
     setNeedsHistoryRecovery(false);
     interruptedRequestRef.current = null;
     setSending(false);
@@ -533,6 +550,7 @@ export default function NativeWizrdChatScreen() {
     sendingRef.current = true;
     setSending(true);
     setError(null);
+    setResponseNotice(null);
     setNeedsHistoryRecovery(false);
     setInput("");
     const optimisticMessage: WizrdMessage = {
@@ -558,6 +576,7 @@ export default function NativeWizrdChatScreen() {
     ]);
     shouldAutoScrollRef.current = true;
     const controller = new AbortController();
+    stopRequestedRef.current = false;
     streamAbortRef.current = controller;
 
     try {
@@ -589,7 +608,28 @@ export default function NativeWizrdChatScreen() {
       ));
       setNeedsHistoryRecovery(false);
     } catch (cause) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) {
+        if (stopRequestedRef.current) {
+          stopRequestedRef.current = false;
+          interruptedRequestRef.current = { message: messageToSend, knownMessageIds };
+          const historyRecovered = conversationId
+            ? await loadConversation(conversationId)
+            : (() => {
+              setConversationId(null);
+              setMessages([]);
+              setInput((current) => current || messageToSend);
+              interruptedRequestRef.current = null;
+              setNeedsHistoryRecovery(false);
+              return true;
+            })();
+          if (historyRecovered) {
+            setResponseNotice(
+              "Response stopped. Your prompt is ready to resend; a completed reply may be in chat history.",
+            );
+          }
+        }
+        return;
+      }
       const failureMessage = cause instanceof Error ? cause.message : "WiZrd could not complete this response.";
       setMessages((current) => current.flatMap((item) => {
         if (item.id !== streamMessageId) return [item];
@@ -602,18 +642,22 @@ export default function NativeWizrdChatScreen() {
       setError(`${failureMessage} Reload saved chat history before retrying.`);
     } finally {
       if (streamAbortRef.current === controller) streamAbortRef.current = null;
+      stopRequestedRef.current = false;
       sendingRef.current = false;
       setSending(false);
     }
   };
 
+  const stopGeneration = () => {
+    const controller = streamAbortRef.current;
+    if (!controller || controller.signal.aborted) return;
+    stopRequestedRef.current = true;
+    controller.abort();
+  };
+
   const renderMessage = ({ item }: { item: WizrdMessage }) => {
     const mine = item.role === "user";
     const showCopyActions = canCopyWizrdMessage(item);
-    const renderCodeBlock = createNativeWizrdCodeBlockRenderer(colors);
-    const markdownRules: RenderRules | undefined = showCopyActions
-      ? { fence: renderCodeBlock, code_block: renderCodeBlock }
-      : undefined;
     return (
       <View style={[styles.messageRow, mine && styles.userMessageRow]}>
         <View
@@ -630,27 +674,11 @@ export default function NativeWizrdChatScreen() {
             mine ? (
               <Text style={[styles.messageText, { color: "#ffffff" }]}>{item.content}</Text>
             ) : (
-              <Markdown rules={markdownRules} style={{
-                body: { color: colors.text, fontSize: 14, lineHeight: 21 },
-                text: { color: colors.text },
-                paragraph: { color: colors.text, marginTop: 0, marginBottom: 7, fontSize: 14, lineHeight: 21 },
-                heading1: { color: colors.text, fontSize: 21, fontWeight: "900", marginTop: 5, marginBottom: 7 },
-                heading2: { color: colors.text, fontSize: 18, fontWeight: "900", marginTop: 5, marginBottom: 6 },
-                heading3: { color: colors.text, fontSize: 16, fontWeight: "800", marginTop: 4, marginBottom: 5 },
-                bullet_list: { marginTop: 2, marginBottom: 7 },
-                ordered_list: { marginTop: 2, marginBottom: 7 },
-                list_item: { marginVertical: 2 },
-                code_inline: { color: colors.text, backgroundColor: colors.control, borderRadius: 4 },
-                code_block: { color: colors.text, backgroundColor: colors.control, borderRadius: 8, padding: 8 },
-                fence: { color: colors.text, backgroundColor: colors.control, borderRadius: 8, padding: 8 },
-                blockquote: { borderLeftColor: "#8b5cf6", borderLeftWidth: 3, paddingLeft: 9, opacity: 0.9 },
-                link: { color: "#93c5fd", textDecorationLine: "underline" },
-                strong: { color: colors.text, fontWeight: "900" },
-                em: { color: colors.text, fontStyle: "italic" },
-                hr: { backgroundColor: colors.border },
-              }}>
-                {item.content}
-              </Markdown>
+              <WizrdAssistantMessage
+                canCopyBlocks={showCopyActions}
+                colors={colors}
+                content={item.content}
+              />
             )
           ) : item.isStreaming ? (
             <View accessibilityLabel="WiZrd is typing" style={styles.bubbleTyping}>
@@ -666,7 +694,7 @@ export default function NativeWizrdChatScreen() {
           {showCopyActions ? (
             <WizrdCopyButton
               color={colors.muted}
-              content={item.content}
+              content={getWizrdMessageCopyContent(item.content)}
               kind="message"
               mutedColor={colors.muted}
             />
@@ -788,6 +816,15 @@ export default function NativeWizrdChatScreen() {
               <View accessibilityLabel="WiZrd is typing" style={styles.typingIndicator}>
                 <ActivityIndicator color="#8b5cf6" size="small" />
                 <Text style={[styles.typingText, { color: colors.muted }]}>WiZrd is thinking…</Text>
+                <Pressable
+                  accessibilityLabel="Stop response"
+                  accessibilityRole="button"
+                  onPress={stopGeneration}
+                  style={styles.stopButton}
+                >
+                  <Square color={colors.muted} size={13} />
+                  <Text style={[styles.stopButtonText, { color: colors.muted }]}>Stop</Text>
+                </Pressable>
               </View>
             ) : null}
             <View style={styles.composerRow}>
@@ -813,6 +850,14 @@ export default function NativeWizrdChatScreen() {
                 <Send color="#ffffff" size={19} strokeWidth={2.5} />
               </Pressable>
             </View>
+            {responseNotice ? (
+              <Text
+                accessibilityLiveRegion="polite"
+                style={[styles.responseNotice, { color: colors.muted }]}
+              >
+                {responseNotice}
+              </Text>
+            ) : null}
           </NativeGlassSurface>
         </KeyboardAvoidingView>
       </SafeAreaView>
@@ -1098,6 +1143,9 @@ const styles = StyleSheet.create({
   incompleteText: { marginTop: 8, fontSize: 11, lineHeight: 15 },
   composer: { paddingHorizontal: 12, paddingTop: 10, paddingBottom: 8, borderTopWidth: 1 },
   typingIndicator: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 6, paddingBottom: 8 },
+  stopButton: { minHeight: 34, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5, marginLeft: "auto", paddingHorizontal: 9, borderWidth: 1, borderColor: "rgba(148,163,184,0.35)", borderRadius: 10 },
+  stopButtonText: { fontSize: 11, fontWeight: "700" },
+  responseNotice: { paddingHorizontal: 6, paddingTop: 6, fontSize: 11, lineHeight: 15 },
   typingText: { fontSize: 12, fontWeight: "600" },
   composerRow: { flexDirection: "row", alignItems: "flex-end", gap: 9 },
   input: { flex: 1, minHeight: 48, maxHeight: 130, paddingHorizontal: 15, paddingTop: 13, paddingBottom: 12, borderWidth: 1, borderRadius: 19, fontSize: 14, lineHeight: 20 },

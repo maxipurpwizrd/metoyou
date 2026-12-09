@@ -1,4 +1,5 @@
 import { nativeSupabase } from "./supabase";
+import { getNativePublicProfileById } from "./profile";
 
 export const NATIVE_TRACKS_PAGE_SIZE = 8;
 
@@ -55,12 +56,7 @@ export async function fetchNativeTrackById(postId: string): Promise<NativeTrack 
   if (error) throw error;
   if (!data?.audio_url) return null;
 
-  const { data: profile, error: profileError } = await nativeSupabase
-    .from("public_profiles")
-    .select("username, profile_pic")
-    .eq("id", data.author_id)
-    .maybeSingle();
-  if (profileError) throw profileError;
+  const profile = await getNativePublicProfileById(data.author_id);
 
   return {
     ...data,

@@ -7,6 +7,13 @@ import {
   isValidUuid,
   jsonResponse,
 } from '../_shared/native.ts';
+import {
+  createNativeCallPushFailures,
+  filterAuthorizedNativeCallDeliveries,
+  mapExpoTicketResults,
+  parseClaimedNativeCallDeliveries,
+  recordNativeCallPushResults,
+} from '../_shared/nativeCallPushAuthorization.ts';
 
 const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 const MAX_PUSH_BATCH = 100;
@@ -67,26 +74,33 @@ async function sendInvitationPush(
   );
   if (claimError) throw new Error('Could not claim native push deliveries');
 
-  const claimed = (deliveries ?? []).slice(0, MAX_PUSH_BATCH) as Array<{
-    delivery_id: string;
-    device_id: string;
-    expo_push_token: string;
-  }>;
+  const claimed = parseClaimedNativeCallDeliveries(deliveries).slice(0, MAX_PUSH_BATCH);
   if (claimed.length === 0) return { queued: 0, reason: 'no_active_devices_or_already_dispatched' };
 
   const expoAccessToken = Deno.env.get('EXPO_ACCESS_TOKEN');
-  if (!expoAccessToken) {
-    await Promise.all(claimed.map((delivery) => adminClient.rpc('native_record_push_result', {
-      p_delivery_id: delivery.delivery_id,
-      p_status: 'failed',
-      p_ticket_id: null,
-      p_error_code: 'EXPO_ACCESS_TOKEN_NOT_CONFIGURED',
-      p_revoke_device: false,
-    })));
-    return { queued: 0, reason: 'push_credentials_not_configured' };
-  }
+  const persistResults = async (results: ReturnType<typeof createNativeCallPushFailures>) => {
+    const failures = await recordNativeCallPushResults(results, async (result) => {
+      const { error } = await adminClient.rpc('native_record_push_result', {
+        p_delivery_id: result.delivery_id,
+        p_attempt_generation: result.attempt_generation,
+        p_status: result.status,
+        p_ticket_id: result.ticket_id,
+        p_error_code: result.error_code,
+        p_revoke_device: result.revoke_device,
+      });
+      return { error };
+    });
+    if (failures.length > 0) {
+      console.error('Could not persist native call push results', failures.map(({ delivery_id, attempt_generation, error }) => ({
+        delivery_id,
+        attempt_generation,
+        error: error instanceof Error ? error.message : String(error),
+      })));
+    }
+    return failures;
+  };
 
-  const messages = claimed.map((delivery) => ({
+  const messagesByDelivery = new Map(claimed.map((delivery) => [delivery.delivery_id, {
     to: delivery.expo_push_token,
     sound: 'default',
     title: 'Incoming call',
@@ -94,6 +108,7 @@ async function sendInvitationPush(
     data: {
       type: 'native_call_invitation',
       invitationId: invitation.id,
+      deliveryId: delivery.delivery_id,
       callType: invitation.call_type,
     },
     priority: 'high',
@@ -101,29 +116,46 @@ async function sendInvitationPush(
     channelId: 'calls',
     collapseId: invitation.id,
     tag: invitation.id,
-  }));
+  }]));
 
-  const { data: blockRows, error: blockError } = await adminClient
-    .from('user_blocks')
-    .select('blocker_user_id')
-    .or(`and(blocker_user_id.eq.${invitation.caller_id},blocked_user_id.eq.${invitation.callee_id}),and(blocker_user_id.eq.${invitation.callee_id},blocked_user_id.eq.${invitation.caller_id})`)
-    .limit(1);
-  if (blockError) throw new Error('Could not verify call invitation block status');
-  if ((blockRows ?? []).length > 0) {
-    const recorded = await Promise.all(claimed.map((delivery) => adminClient.rpc('native_record_push_result', {
-      p_delivery_id: delivery.delivery_id,
-      p_status: 'failed',
-      p_ticket_id: null,
-      p_error_code: 'PARTICIPANTS_BLOCKED',
-      p_revoke_device: false,
-    })));
-    if (recorded.some(({ error }) => error)) {
-      throw new Error('Could not record suppressed native call push deliveries');
-    }
-    return { queued: 0, reason: 'participants_blocked' };
+  const { data: authorizationData, error: authorizationError } = await adminClient.rpc(
+    'native_authorize_call_push_submission',
+    {
+      p_delivery_ids: claimed.map(({ delivery_id }) => delivery_id),
+      p_attempt_generations: claimed.map(({ attempt_generation }) => attempt_generation),
+    },
+  );
+  if (authorizationError) throw new Error('Could not authorize native call push submissions');
+  const authorization = filterAuthorizedNativeCallDeliveries(claimed, authorizationData);
+  const authorized = authorization.authorized;
+  if (authorized.length === 0) {
+    return {
+      queued: 0,
+      suppressed: authorization.suppressed,
+      notAuthorized: authorization.unresolved,
+      reason: 'no_authorized_deliveries',
+    };
   }
 
-  // A block can still be added after this check and before the Expo request.
+  if (!expoAccessToken) {
+    const failures = await persistResults(
+      createNativeCallPushFailures(authorized, 'EXPO_ACCESS_TOKEN_NOT_CONFIGURED'),
+    );
+    return {
+      attempted: authorized.length,
+      providerTicketed: 0,
+      resultRecordingFailures: failures.length,
+      reason: failures.length > 0 ? 'push_credentials_and_result_recording_failed' : 'push_credentials_not_configured',
+    };
+  }
+
+  const messages = authorized.map((delivery) => {
+    const message = messagesByDelivery.get(delivery.delivery_id);
+    if (!message) throw new Error('Authorized push is missing its prepared message');
+    return message;
+  });
+
+  // Authorization is the last database check before submission; Expo acceptance cannot be recalled.
   let response: Response;
   let tickets: unknown;
   try {
@@ -141,36 +173,34 @@ async function sendInvitationPush(
     const result = await response.json();
     tickets = isRecord(result) ? result.data : null;
     if (!response.ok || !Array.isArray(tickets)) throw new Error('Expo push transport rejected the batch');
-  } catch {
-    await Promise.all(claimed.map((delivery) => adminClient.rpc('native_record_push_result', {
-      p_delivery_id: delivery.delivery_id,
-      p_status: 'failed',
-      p_ticket_id: null,
-      p_error_code: 'EXPO_TRANSPORT_ERROR',
-      p_revoke_device: false,
-    })));
-    return { attempted: claimed.length, providerTicketed: 0, reason: 'transient_push_transport_failure' };
+  } catch (error) {
+    console.error('Expo rejected the native call push batch', error instanceof Error ? error.message : String(error));
+    const failures = await persistResults(createNativeCallPushFailures(authorized, 'EXPO_TRANSPORT_ERROR'));
+    return {
+      attempted: authorized.length,
+      providerTicketed: 0,
+      resultRecordingFailures: failures.length,
+      reason: failures.length > 0
+        ? 'push_transport_and_result_recording_failed'
+        : 'transient_push_transport_failure',
+    };
   }
 
-  const ticketResults = tickets as Array<{ status?: string; id?: string; message?: string; details?: { error?: string } }>;
-  const recorded = await Promise.all(claimed.map(async (delivery, index) => {
-    const ticket = ticketResults[index];
-    const stale = ticket?.details?.error === 'DeviceNotRegistered';
-    const successful = ticket?.status === 'ok' && typeof ticket.id === 'string';
-    const { error } = await adminClient.rpc('native_record_push_result', {
-      p_delivery_id: delivery.delivery_id,
-      p_status: stale ? 'stale_token' : successful ? 'provider_ticketed' : 'failed',
-      p_ticket_id: successful ? ticket.id : null,
-      p_error_code: stale ? 'DeviceNotRegistered' : successful ? null : ticket?.details?.error ?? 'EXPO_TICKET_ERROR',
-      p_revoke_device: stale,
-    });
-    return { successful, stale, recordFailed: Boolean(error) };
-  }));
+  const ticketResults = mapExpoTicketResults(authorized, tickets);
+  const failures = await persistResults(ticketResults);
+  const failedResultIds = new Set(failures.map(({ delivery_id, attempt_generation }) =>
+    `${delivery_id}:${attempt_generation}`));
+  const recorded = ticketResults.filter((result) =>
+    !failedResultIds.has(`${result.delivery_id}:${result.attempt_generation}`));
 
   return {
-    attempted: claimed.length,
-    providerTicketed: recorded.filter((item) => item.successful && !item.recordFailed).length,
-    stale: recorded.filter((item) => item.stale && !item.recordFailed).length,
+    attempted: authorized.length,
+    suppressed: authorization.suppressed,
+    notAuthorized: authorization.unresolved,
+    providerTicketed: recorded.filter((result) => result.status === 'provider_ticketed').length,
+    stale: recorded.filter((result) => result.status === 'stale_token').length,
+    failed: recorded.filter((result) => result.status === 'failed').length,
+    resultRecordingFailures: failures.length,
     receiptProcessing: 'Provider tickets are stored for receipt checks; this does not confirm notification display on a device.',
   };
 }

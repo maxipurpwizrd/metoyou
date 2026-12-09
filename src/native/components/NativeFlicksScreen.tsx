@@ -17,7 +17,6 @@ import { File, Paths } from "expo-file-system";
 import * as MediaLibrary from "expo-media-library/legacy";
 import { LinearGradient } from "expo-linear-gradient";
 import { BlurTargetView } from "expo-blur";
-import * as ExpoLinking from "expo-linking";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { Ban, Download, Flag, MessageCircle, Repeat2, Share2, Trash2 } from "lucide-react-native";
@@ -33,7 +32,10 @@ import {
   type NativeFlick,
 } from "../lib/flicks";
 import { blockNativeUser, deleteNativePost, reportNativePost, toggleNativePostLike } from "../lib/posts";
+import { flickShareUrl } from "../lib/deepLinks";
+import { getNativeErrorPresentation, reportNativeError } from "../lib/nativeErrorPresentation";
 import NativeBlurBackdrop, { NativeBlurTargetContext, type NativeBlurTargetRef } from "./NativeBlurBackdrop";
+import NativeErrorNotice from "./NativeErrorNotice";
 import NativeCommentsSheet from "./NativeCommentsSheet";
 import NativeConfirmDialog from "./NativeConfirmDialog";
 import NativeFlicksShareButton from "./NativeFlicksShareButton";
@@ -50,11 +52,9 @@ const REPORT_REASONS = [
 type Confirmation = { type: "delete" | "block"; flick: NativeFlick } | null;
 
 function errorMessage(cause: unknown, fallback: string) {
-  if (cause instanceof Error) return cause.message;
-  if (cause && typeof cause === "object" && "message" in cause && typeof cause.message === "string") {
-    return cause.message;
-  }
-  return fallback;
+  reportNativeError(cause);
+  const presentation = getNativeErrorPresentation(cause);
+  return presentation.category === "unknown" ? fallback : presentation.message;
 }
 
 export default function NativeFlicksScreen() {
@@ -86,10 +86,12 @@ export default function NativeFlicksScreen() {
   const [focusedFlick, setFocusedFlick] = useState<NativeFlick | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [focusedLoading, setFocusedLoading] = useState(Boolean(requestedPostId));
+  const [focusedRetryCount, setFocusedRetryCount] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
-  const [feedError, setFeedError] = useState<string | null>(null);
+  const [feedError, setFeedError] = useState<unknown | null>(null);
+  const [feedErrorOperation, setFeedErrorOperation] = useState<"first" | "more" | "focused" | null>(null);
   const [expandedCaptions, setExpandedCaptions] = useState<Set<string>>(new Set());
   const [commentsFlickId, setCommentsFlickId] = useState<string | null>(null);
   const [menuFlick, setMenuFlick] = useState<NativeFlick | null>(null);
@@ -108,6 +110,7 @@ export default function NativeFlicksScreen() {
     setHasMore(true);
     setLoadingMore(false);
     setFeedError(null);
+    setFeedErrorOperation(null);
     setInitialLoading(!refresh);
     setRefreshing(refresh);
     try {
@@ -121,7 +124,9 @@ export default function NativeFlicksScreen() {
       setHasMore(nextHasMore);
     } catch (cause) {
       if (requestGeneration.current === generation) {
-        setFeedError(errorMessage(cause, "Unable to load Flicks. Check your connection and try again."));
+        reportNativeError(cause);
+        setFeedError(cause);
+        setFeedErrorOperation("first");
       }
     } finally {
       if (requestGeneration.current === generation) {
@@ -147,7 +152,11 @@ export default function NativeFlicksScreen() {
             if (requestedShowComments) setCommentsFlickId(flick.id);
           }
         } catch (cause) {
-          if (active) setFeedError(errorMessage(cause, "Unable to load this Flick."));
+          if (active) {
+            reportNativeError(cause);
+            setFeedError(cause);
+            setFeedErrorOperation("focused");
+          }
         } finally {
           if (active) setFocusedLoading(false);
         }
@@ -161,7 +170,7 @@ export default function NativeFlicksScreen() {
     return () => {
       requestGeneration.current += 1;
     };
-  }, [loadFirstPage, requestedPostId, requestedShowComments, userId]);
+  }, [focusedRetryCount, loadFirstPage, requestedPostId, requestedShowComments, userId]);
 
   const loadMore = useCallback(async () => {
     if (!userId || requestedPostId || !hasMoreRef.current || loadingMoreRef.current || flicks.length === 0) return;
@@ -169,6 +178,7 @@ export default function NativeFlicksScreen() {
     loadingMoreRef.current = true;
     setLoadingMore(true);
     setFeedError(null);
+    setFeedErrorOperation(null);
     try {
       const rows = await fetchNativeFlicksPage(flicks[flicks.length - 1].created_at);
       if (requestGeneration.current !== generation) return;
@@ -183,7 +193,9 @@ export default function NativeFlicksScreen() {
       setHasMore(nextHasMore);
     } catch (cause) {
       if (requestGeneration.current === generation) {
-        setFeedError(errorMessage(cause, "Unable to load more Flicks."));
+        reportNativeError(cause);
+        setFeedError(cause);
+        setFeedErrorOperation("more");
       }
     } finally {
       if (requestGeneration.current === generation) {
@@ -192,6 +204,12 @@ export default function NativeFlicksScreen() {
       }
     }
   }, [flicks, requestedPostId, userId]);
+
+  const retryFeedError = useCallback(() => {
+    if (feedErrorOperation === "focused") setFocusedRetryCount((count) => count + 1);
+    else if (feedErrorOperation === "more") void loadMore();
+    else void loadFirstPage(true);
+  }, [feedErrorOperation, loadFirstPage, loadMore]);
 
   const updateFlick = useCallback((flickId: string, update: Partial<NativeFlick>) => {
     setFlicks((current) => current.map((flick) => flick.id === flickId ? { ...flick, ...update } : flick));
@@ -232,7 +250,7 @@ export default function NativeFlicksScreen() {
   };
 
   const shareFlick = async (flick: NativeFlick) => {
-    const url = ExpoLinking.createURL("flicks", { queryParams: { postId: flick.id } });
+    const url = flickShareUrl(flick.id);
     await Share.share({
       title: `${flick.username}'s Flick`,
       message: [flick.text, url].filter(Boolean).join("\n\n"),
@@ -414,13 +432,10 @@ export default function NativeFlicksScreen() {
                 ) : (
                   <View style={[styles.emptyState, { height: pageHeight }]}>
                     {feedError ? (
-                    <>
-                      <Text style={styles.errorTitle}>Flicks didn’t load</Text>
-                      <Text style={styles.statusText}>{feedError}</Text>
-                      <Pressable onPress={() => requestedPostId ? router.replace("/(app)/(tabs)/flicks") : void loadFirstPage()} style={styles.retryButton}>
-                        <Text style={styles.retryText}>Try again</Text>
-                      </Pressable>
-                    </>
+                      <NativeErrorNotice
+                        error={feedError}
+                        onRetry={retryFeedError}
+                      />
                     ) : (
                       <>
                         <Text style={styles.emptyEmoji}>🖼️</Text>
@@ -438,10 +453,7 @@ export default function NativeFlicksScreen() {
                     <Text style={styles.statusText}>Loading more Flicks…</Text>
                   </View>
                 ) : feedError && visibleFlicks.length > 0 ? (
-                  <Pressable onPress={() => void loadMore()} style={styles.loadingFooter}>
-                    <Text style={styles.errorTitle}>{feedError}</Text>
-                    <Text style={styles.retryText}>Tap to retry</Text>
-                  </Pressable>
+                  <NativeErrorNotice compact error={feedError} onRetry={retryFeedError} />
                 ) : undefined
               }
             />

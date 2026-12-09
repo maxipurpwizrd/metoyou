@@ -1,4 +1,5 @@
 import { nativeSupabase } from "./supabase";
+import { getNativePublicProfileById } from "./profile";
 
 export const NATIVE_CLIPS_PAGE_SIZE = 8;
 
@@ -37,12 +38,7 @@ export async function fetchNativeClipById(postId: string): Promise<NativeClip | 
   if (error) throw error;
   if (!data?.video_url) return null;
 
-  const { data: profile, error: profileError } = await nativeSupabase
-    .from("public_profiles")
-    .select("username, profile_pic")
-    .eq("id", data.author_id)
-    .maybeSingle();
-  if (profileError) throw profileError;
+  const profile = await getNativePublicProfileById(data.author_id);
 
   return {
     ...data,

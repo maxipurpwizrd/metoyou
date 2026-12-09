@@ -1,4 +1,8 @@
-import { NATIVE_OFFLINE_MESSAGE } from "../lib/networkStatus";
+import {
+  dismissNativeOfflineActionPrompt,
+  NATIVE_OFFLINE_MESSAGE,
+  subscribeToNativeOfflineActionAttempt,
+} from "../lib/networkStatus";
 import { useNativeConnectivity } from "../contexts/NativeQueryProvider";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useEffect, useRef, useState } from "react";
@@ -25,11 +29,17 @@ export default function NativeOfflinePrompt() {
   const colors = NATIVE_THEME_COLORS[theme];
   const insets = useSafeAreaInsets();
   const [mode, setMode] = useState<PromptMode>(null);
+  const [showActionOfflinePrompt, setShowActionOfflinePrompt] = useState(false);
   const [hideConnectionHiccup, setHideConnectionHiccup] = useState<boolean | null>(null);
   const [preferenceSaveFailed, setPreferenceSaveFailed] = useState(false);
   const outageHandled = useRef(false);
   const recoveryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const shouldShowOfflineMessage = isConnectivityOffline || status === "offlineDeferred";
+
+  useEffect(
+    () => subscribeToNativeOfflineActionAttempt(() => setShowActionOfflinePrompt(true)),
+    [],
+  );
 
   useEffect(() => {
     let active = true;
@@ -84,6 +94,10 @@ export default function NativeOfflinePrompt() {
   }, []);
 
   const close = () => setMode(null);
+  const closeActionOfflinePrompt = () => {
+    setShowActionOfflinePrompt(false);
+    dismissNativeOfflineActionPrompt();
+  };
   const hideConnectionMessage = async () => {
     setPreferenceSaveFailed(false);
     try {
@@ -172,6 +186,36 @@ export default function NativeOfflinePrompt() {
           </View>
         </View>
       </Modal>
+      <Modal
+        animationType="fade"
+        onRequestClose={closeActionOfflinePrompt}
+        statusBarTranslucent
+        transparent
+        visible={showActionOfflinePrompt}
+      >
+        <View style={styles.backdrop}>
+          <NativeBlurBackdrop intensity={28} overlayColor="rgba(3,10,20,0.56)" />
+          <View
+            accessibilityViewIsModal
+            style={[styles.dialog, styles.actionDialog, { backgroundColor: colors.surface, borderColor: colors.border }]}
+          >
+            <View style={[styles.iconWrap, { backgroundColor: colors.control }]}>
+              <WifiOff color={colors.accent} size={27} />
+            </View>
+            <Text style={[styles.title, { color: colors.text }]}>You’re offline</Text>
+            <Text style={[styles.message, styles.actionMessage, { color: colors.muted }]}>
+              Check your connection and try again.
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={closeActionOfflinePrompt}
+              style={[styles.actionDismissButton, { backgroundColor: colors.accent }]}
+            >
+              <Text style={[styles.actionDismissText, { color: colors.accentText }]}>Got it</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
     </>
   );
 }
@@ -209,6 +253,17 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 22,
   },
+  actionDialog: { paddingTop: 26 },
+  actionMessage: { marginBottom: 4 },
+  actionDismissButton: {
+    width: "100%",
+    minHeight: 46,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 18,
+    borderRadius: 13,
+  },
+  actionDismissText: { fontSize: 15, fontWeight: "800" },
   closeButton: {
     position: "absolute",
     top: 12,

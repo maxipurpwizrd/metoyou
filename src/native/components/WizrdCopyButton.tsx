@@ -10,9 +10,11 @@ import { setStringAsync } from "expo-clipboard";
 
 type Props = {
   content: string;
-  kind: "code" | "message";
+  kind: "block" | "code" | "message";
   color: string;
   mutedColor: string;
+  actionLabel?: string;
+  targetLabel?: string;
 };
 
 type CopyState = "idle" | "copied" | "failed";
@@ -24,6 +26,8 @@ export default function WizrdCopyButton({
   kind,
   color,
   mutedColor,
+  actionLabel,
+  targetLabel,
 }: Props) {
   const [copyState, setCopyState] = useState<CopyState>("idle");
   const [busy, setBusy] = useState(false);
@@ -64,30 +68,43 @@ export default function WizrdCopyButton({
   };
 
   const isCopied = copyState === "copied";
+  const copyTarget = kind === "message"
+    ? "assistant message"
+    : kind === "block"
+    ? targetLabel ?? "response block"
+    : "code";
   const label = copyState === "failed"
     ? "Copy failed"
     : isCopied
     ? "Copied"
-    : kind === "code"
-    ? "Copy code"
-    : "Copy";
+    : actionLabel
+    ? actionLabel
+    : kind === "message"
+    ? "Copy"
+    : kind === "block"
+    ? "Copy block"
+    : "Copy code";
 
   return (
     <Pressable
       accessibilityLabel={copyState === "failed"
-        ? `Could not copy ${kind === "code" ? "code" : "assistant message"}`
+        ? `Could not copy ${copyTarget}`
         : isCopied
-        ? `Copied ${kind === "code" ? "code" : "assistant message"}`
-        : kind === "code"
-        ? "Copy code"
-        : "Copy assistant message"}
+        ? `Copied ${copyTarget}`
+        : actionLabel
+        ? actionLabel
+        : kind === "message"
+        ? "Copy assistant message"
+        : kind === "block"
+        ? "Copy response block"
+        : "Copy code"}
       accessibilityRole="button"
       accessibilityState={{ disabled: busy }}
       disabled={busy}
       onPress={copy}
       style={({ pressed }) => [
         styles.button,
-        kind === "code" ? styles.codeButton : styles.messageButton,
+        kind === "message" ? styles.messageButton : styles.codeButton,
         pressed && styles.pressed,
       ]}
     >

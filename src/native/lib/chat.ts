@@ -1,6 +1,20 @@
 import type { RealtimeChannel } from "@supabase/supabase-js";
-import { File } from "expo-file-system";
+import {
+  cacheDirectory,
+  deleteAsync,
+  downloadAsync,
+  getInfoAsync,
+} from "expo-file-system/legacy";
 import type { Message } from "../../types/message";
+import {
+  createSupabaseMediaReferenceResolver,
+  parseMediaReference,
+} from "../../lib/mediaReference";
+import { getNativePublicProfileById } from "./profile";
+import {
+  deleteNativeR2Media,
+  uploadNativePrivateR2Media,
+} from "./r2MediaUpload";
 import { nativeSupabase } from "./supabase";
 
 export type NativeChatAttachment = {
@@ -24,37 +38,59 @@ export type NativeMessageCursor = {
 };
 
 const MAX_CHAT_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+let privateMediaResolver: ReturnType<typeof createSupabaseMediaReferenceResolver> | null = null;
+let privateMediaResolverScope: string | null = null;
 
-function getSafeExtension(name: string, mimeType: string) {
-  const fromName = name.match(/\.([a-z0-9]{1,10})$/i)?.[1];
-  const fromMime = mimeType.split("/")[1]?.split(/[;+]/)[0];
-  const extension = fromName || fromMime || "bin";
-  return extension.toLowerCase().replace(/[^a-z0-9]/g, "") || "bin";
+function safeErrorName(cause: unknown) {
+  return cause instanceof Error ? cause.name : "UnknownError";
+}
+
+function getPrivateMediaResolver(userId: string) {
+  if (!privateMediaResolver || privateMediaResolverScope !== userId) {
+    privateMediaResolver = createSupabaseMediaReferenceResolver(nativeSupabase, {
+      cacheScope: userId,
+    });
+    privateMediaResolverScope = userId;
+  }
+  return privateMediaResolver;
+}
+
+export async function resolveNativeChatMediaUrl(
+  reference: string,
+  messageId: string,
+  userId: string,
+  refresh = false,
+) {
+  if (parseMediaReference(reference).kind !== "r2-private") return reference;
+  const resolver = getPrivateMediaResolver(userId);
+  return refresh
+    ? resolver.refresh(reference, messageId)
+    : resolver.resolve(reference, messageId);
+}
+
+export function clearNativeChatMediaUrlCache() {
+  privateMediaResolver?.clearPrivateUrlCache();
+  privateMediaResolver = null;
+  privateMediaResolverScope = null;
 }
 
 async function uploadChatFile(input: {
   conversationId: string;
   uri: string;
-  name: string;
   mimeType: string;
+  sizeBytes?: number | null;
 }) {
-  const file = new File(input.uri);
-  const bytes = await file.bytes();
-  if (bytes.byteLength > MAX_CHAT_ATTACHMENT_BYTES) {
+  if (input.sizeBytes !== undefined && input.sizeBytes !== null &&
+    input.sizeBytes > MAX_CHAT_ATTACHMENT_BYTES) {
     throw new Error("Attachments must be 25 MB or smaller.");
   }
-  if (!bytes.byteLength) throw new Error("The selected file is empty.");
-
-  const path = `${input.conversationId}/${Date.now()}-${Math.random().toString(36).slice(2)}.${getSafeExtension(input.name, input.mimeType)}`;
-  const { error } = await nativeSupabase.storage.from("messages").upload(path, bytes, {
+  return uploadNativePrivateR2Media({
+    category: "message-attachment",
+    conversationId: input.conversationId,
+    uri: input.uri,
     contentType: input.mimeType,
-    upsert: false,
+    sizeBytes: input.sizeBytes ?? undefined,
   });
-  if (error) throw error;
-
-  const { data } = nativeSupabase.storage.from("messages").getPublicUrl(path);
-  if (!data.publicUrl) throw new Error("The uploaded file URL could not be created.");
-  return data.publicUrl;
 }
 
 export async function uploadNativeChatAttachment(
@@ -67,8 +103,8 @@ export async function uploadNativeChatAttachment(
   const url = await uploadChatFile({
     conversationId,
     uri: attachment.uri,
-    name: attachment.name,
     mimeType: attachment.mimeType,
+    sizeBytes: attachment.size,
   });
 
   if (attachment.kind === "image") return { imageUrl: url };
@@ -87,9 +123,230 @@ export async function uploadNativeVoiceNote(uri: string, conversationId: string)
   return uploadChatFile({
     conversationId,
     uri,
-    name: `${Date.now()}.m4a`,
     mimeType: "audio/mp4",
   });
+}
+
+async function isNativeChatMediaReferenced(reference: string) {
+  const checks = [
+    nativeSupabase.from("messages").select("id").eq("image_url", reference).limit(1),
+    nativeSupabase.from("messages").select("id").eq("video_url", reference).limit(1),
+    nativeSupabase.from("messages").select("id").eq("audio_url", reference).limit(1),
+    nativeSupabase
+      .from("messages")
+      .select("id")
+      .contains("metadata", { attachment_url: reference })
+      .limit(1),
+  ];
+  for (const check of checks) {
+    const { data, error } = await check;
+    if (error) throw error;
+    if (data?.length) return true;
+  }
+  return false;
+}
+
+export async function cleanupUnreferencedNativeChatUpload(
+  upload: NativeChatUpload,
+  conversationId: string,
+) {
+  const candidates = [
+    upload.imageUrl,
+    upload.videoUrl,
+    upload.audioUrl,
+    upload.attachmentMetadata?.attachment_url,
+  ];
+  const references = [...new Set(candidates.filter(
+    (candidate): candidate is string => typeof candidate === "string",
+  ))];
+  for (const reference of references) {
+    const parsed = parseMediaReference(reference);
+    if (parsed.kind !== "r2-private" || !parsed.objectKey) continue;
+    const segments = parsed.objectKey.split("/");
+    if (parsed.category !== "message-attachment" || segments[2] !== conversationId) {
+      console.warn("Skipped cleanup of a private chat attachment with a mismatched conversation.");
+      continue;
+    }
+    try {
+      if (await isNativeChatMediaReferenced(reference)) {
+        console.warn("Skipped cleanup of a private chat attachment that is still referenced.");
+        continue;
+      }
+      await deleteNativeR2Media(reference);
+    } catch (cleanupCause) {
+      console.warn(
+        "Could not clean up an unsent private chat attachment.",
+        safeErrorName(cleanupCause),
+      );
+    }
+  }
+}
+
+function getForwardedContentType(
+  reference: string,
+  kind: "image" | "video" | "audio" | "file",
+  metadataType?: unknown,
+) {
+  if (typeof metadataType === "string" && metadataType.includes("/")) {
+    return metadataType;
+  }
+  const extension = parseMediaReference(reference).objectKey
+    ?.split("/")
+    .at(-1)
+    ?.split(".")
+    .at(-1)
+    ?.toLowerCase();
+  const types: Record<string, string> = {
+    aac: "audio/aac",
+    csv: "text/csv",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    heic: "image/heic",
+    heif: "image/heif",
+    jpeg: "image/jpeg",
+    jpg: "image/jpeg",
+    m4a: "audio/mp4",
+    mp3: "audio/mpeg",
+    mov: "video/quicktime",
+    mp4: "video/mp4",
+    ogg: "audio/ogg",
+    pdf: "application/pdf",
+    png: "image/png",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    rtf: "application/rtf",
+    txt: "text/plain",
+    wav: "audio/wav",
+    webm: kind === "video" ? "video/webm" : "audio/webm",
+    webp: "image/webp",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  };
+  return types[extension ?? ""] ?? (kind === "image"
+    ? "image/jpeg"
+    : kind === "video"
+      ? "video/mp4"
+      : kind === "audio"
+        ? "audio/mp4"
+        : "application/octet-stream");
+}
+
+async function copyPrivateChatMediaForForward(
+  reference: string,
+  contentType: string,
+  sourceMessageId: string,
+  destinationConversationId: string,
+  userId: string,
+) {
+  const parsed = parseMediaReference(reference);
+  if (parsed.kind !== "r2-private") return reference;
+  if (parsed.category !== "message-attachment") {
+    throw new Error("This private attachment cannot be forwarded from chat.");
+  }
+  if (!cacheDirectory) throw new Error("Temporary media storage is unavailable.");
+  const signedUrl = await resolveNativeChatMediaUrl(reference, sourceMessageId, userId);
+  const localUri = `${cacheDirectory}/chat-forward-${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    const downloaded = await downloadAsync(signedUrl, localUri);
+    if (downloaded.status < 200 || downloaded.status >= 300) {
+      throw new Error(`The forwarded attachment could not be downloaded (${downloaded.status}).`);
+    }
+    const info = await getInfoAsync(localUri);
+    if (!info.exists || info.isDirectory || !Number.isSafeInteger(info.size) || info.size <= 0) {
+      throw new Error("The forwarded attachment could not be read.");
+    }
+    if (info.size > MAX_CHAT_ATTACHMENT_BYTES) {
+      throw new Error("Attachments must be 25 MB or smaller.");
+    }
+    return await uploadNativePrivateR2Media({
+      category: "message-attachment",
+      conversationId: destinationConversationId,
+      contentType,
+      uri: localUri,
+      sizeBytes: info.size,
+    });
+  } finally {
+    try {
+      await deleteAsync(localUri, { idempotent: true });
+    } catch (cleanupCause) {
+      console.warn(
+        "Could not remove a temporary forwarded chat attachment.",
+        safeErrorName(cleanupCause),
+      );
+    }
+  }
+}
+
+export async function prepareNativeChatForwardUpload(
+  message: Message,
+  destinationConversationId: string,
+  userId: string,
+): Promise<NativeChatUpload> {
+  const attachmentUrl = message.metadata?.attachment_url;
+  const upload: NativeChatUpload = {
+    imageUrl: message.image_url ?? undefined,
+    videoUrl: message.video_url ?? undefined,
+    audioUrl: message.audio_url ?? undefined,
+    ...(typeof attachmentUrl === "string"
+      ? {
+          attachmentMetadata: {
+            attachment_url: attachmentUrl,
+            attachment_name: message.metadata?.attachment_name,
+            attachment_mime_type: message.metadata?.attachment_mime_type,
+            attachment_size: message.metadata?.attachment_size,
+          },
+        }
+      : {}),
+  };
+
+  try {
+    if (upload.imageUrl) {
+      upload.imageUrl = await copyPrivateChatMediaForForward(
+        upload.imageUrl,
+        getForwardedContentType(upload.imageUrl, "image"),
+        message.id,
+        destinationConversationId,
+        userId,
+      );
+    }
+    if (upload.videoUrl) {
+      upload.videoUrl = await copyPrivateChatMediaForForward(
+        upload.videoUrl,
+        getForwardedContentType(upload.videoUrl, "video"),
+        message.id,
+        destinationConversationId,
+        userId,
+      );
+    }
+    if (upload.audioUrl) {
+      upload.audioUrl = await copyPrivateChatMediaForForward(
+        upload.audioUrl,
+        getForwardedContentType(upload.audioUrl, "audio"),
+        message.id,
+        destinationConversationId,
+        userId,
+      );
+    }
+    const forwardedAttachmentMetadata = upload.attachmentMetadata;
+    const forwardedAttachmentUrl = forwardedAttachmentMetadata?.attachment_url;
+    if (forwardedAttachmentMetadata && typeof forwardedAttachmentUrl === "string") {
+      upload.attachmentMetadata = {
+        ...forwardedAttachmentMetadata,
+        attachment_url: await copyPrivateChatMediaForForward(
+          forwardedAttachmentUrl,
+          getForwardedContentType(
+            forwardedAttachmentUrl,
+            "file",
+            forwardedAttachmentMetadata.attachment_mime_type,
+          ),
+          message.id,
+          destinationConversationId,
+          userId,
+        ),
+      };
+    }
+    return upload;
+  } catch (cause) {
+    await cleanupUnreferencedNativeChatUpload(upload, destinationConversationId);
+    throw cause;
+  }
 }
 
 export async function resolveNativeConversation(otherUserId: string) {
@@ -118,14 +375,9 @@ export async function resolveNativeConversation(otherUserId: string) {
 }
 
 export async function fetchNativeChatRecipient(userId: string) {
-  const { data, error } = await nativeSupabase
-    .from("public_profiles")
-    .select("id, username, profile_pic")
-    .eq("id", userId)
-    .maybeSingle();
-  if (error) throw error;
-  if (!data) throw new Error("This profile could not be found.");
-  return data;
+  const profile = await getNativePublicProfileById(userId);
+  if (!profile) throw new Error("This profile could not be found.");
+  return profile;
 }
 
 export async function fetchNativeConversationMessages(
@@ -258,9 +510,22 @@ export async function deleteNativeMessage(messageId: string, senderId: string) {
     .delete()
     .eq("id", messageId)
     .eq("sender_id", senderId)
-    .select("id");
+    .select("id, conversation_id, image_url, video_url, audio_url, metadata");
   if (error) throw error;
   if (!data?.length) throw new Error("The message could not be found or deleted.");
+  const deleted = data[0] as {
+    conversation_id: string;
+    image_url: string | null;
+    video_url: string | null;
+    audio_url: string | null;
+    metadata: Record<string, unknown> | null;
+  };
+  await cleanupUnreferencedNativeChatUpload({
+    imageUrl: deleted.image_url ?? undefined,
+    videoUrl: deleted.video_url ?? undefined,
+    audioUrl: deleted.audio_url ?? undefined,
+    attachmentMetadata: deleted.metadata ?? undefined,
+  }, deleted.conversation_id);
 }
 
 export async function reactToNativeMessage(messageId: string, emoji: string, action: "add" | "remove") {

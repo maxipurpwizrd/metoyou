@@ -1,6 +1,7 @@
 import { nativeSupabase } from "./supabase";
 import { nativeQueryClient } from "./queryClient";
 import { nativeCallHistoryQueryKey } from "./queryKeys";
+import { getNativePublicProfilesByIds } from "./profile";
 
 function invalidateCallHistory(userIds: string[]) {
   return Promise.all([...new Set(userIds)].filter(Boolean).map((userId) =>
@@ -61,12 +62,8 @@ export async function fetchNativeCallHistoryPage(
 
 export async function fetchNativeCallParticipantNames(userIds: string[]): Promise<Record<string, string>> {
   if (!userIds.length) return {};
-  const { data, error } = await nativeSupabase
-    .from("public_profiles")
-    .select("id, username")
-    .in("id", userIds);
-  if (error) throw error;
-  return Object.fromEntries((data ?? []).map((profile) => [profile.id, profile.username ?? "MeToYou user"]));
+  const profiles = await getNativePublicProfilesByIds(userIds);
+  return Object.fromEntries([...profiles].map(([id, profile]) => [id, profile.username || "MeToYou user"]));
 }
 
 export async function createNativeCallHistory(input: {

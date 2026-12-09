@@ -1,0 +1,329 @@
+-- ARCHIVED: local V1 concurrency test; incompatible with the deployed production V2 contract.
+-- Retained for reference and must not be run with Migration A.
+begin;
+
+create extension if not exists dblink with schema extensions;
+
+select plan(4);
+
+set local search_path = extensions, public, auth, pg_catalog;
+
+create temporary table native_call_push_concurrency_results (
+  claim_worker_a integer,
+  claim_worker_b integer,
+  authorization_worker_a integer,
+  authorization_worker_a_allowed boolean,
+  authorization_worker_b integer
+);
+
+do $test$
+declare
+  v_dblink_schema text;
+  v_connection text := 'native_call_push_concurrency_' || replace(gen_random_uuid()::text, '-', '');
+  v_application_name text := 'native-call-concurrency-' || replace(gen_random_uuid()::text, '-', '');
+  v_connection_info text;
+  v_status text;
+  v_sql text;
+  v_caller uuid := gen_random_uuid();
+  v_callee uuid := gen_random_uuid();
+  v_conversation uuid := gen_random_uuid();
+  v_call_history uuid := gen_random_uuid();
+  v_invitation uuid := gen_random_uuid();
+  v_device uuid := gen_random_uuid();
+  v_installation uuid := gen_random_uuid();
+  v_delivery uuid := gen_random_uuid();
+  v_generation integer;
+  v_claim_worker_a integer;
+  v_claim_worker_b integer;
+  v_authorization_worker_a integer;
+  v_authorization_worker_a_allowed boolean;
+  v_authorization_worker_b integer;
+  v_sent integer;
+  v_waiting boolean := false;
+  v_attempt integer;
+  v_drained integer;
+begin
+  select namespace.nspname
+  into v_dblink_schema
+  from pg_catalog.pg_extension extension
+  join pg_catalog.pg_namespace namespace on namespace.oid = extension.extnamespace
+  where extension.extname = 'dblink';
+
+  if v_dblink_schema is null then
+    raise exception 'dblink extension is required for concurrency tests';
+  end if;
+
+  v_connection_info := format(
+    'dbname=%s user=%s application_name=%s',
+    current_database(),
+    session_user,
+    v_application_name
+  );
+  execute format('select %I.dblink_connect($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, v_connection_info;
+
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, 'set request.jwt.claim.role = ''service_role''';
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, 'set request.jwt.claims = ''{"role":"service_role"}''';
+  perform pg_catalog.set_config('request.jwt.claim.role', 'service_role', true);
+  perform pg_catalog.set_config('request.jwt.claims', '{"role":"service_role"}', true);
+
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, format(
+      'insert into auth.users (id, aud, role, email, encrypted_password, email_confirmed_at, raw_app_meta_data, raw_user_meta_data, created_at, updated_at) values (%L::uuid, %L, %L, %L, %L, now(), %L::jsonb, %L::jsonb, now(), now())',
+      v_caller,
+      'authenticated',
+      'authenticated',
+      'native-call-concurrency-' || v_caller::text || '@example.invalid',
+      '',
+      '{}',
+      '{}'
+    );
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, format(
+      'insert into auth.users (id, aud, role, email, encrypted_password, email_confirmed_at, raw_app_meta_data, raw_user_meta_data, created_at, updated_at) values (%L::uuid, %L, %L, %L, %L, now(), %L::jsonb, %L::jsonb, now(), now())',
+      v_callee,
+      'authenticated',
+      'authenticated',
+      'native-call-concurrency-' || v_callee::text || '@example.invalid',
+      '',
+      '{}',
+      '{}'
+    );
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, format(
+      'insert into public.conversations (id, user_1, user_2) values (%L::uuid, %L::uuid, %L::uuid)',
+      v_conversation,
+      least(v_caller, v_callee),
+      greatest(v_caller, v_callee)
+    );
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, format(
+      'insert into public.call_history (id, conversation_id, caller_id, recipient_id, call_type, status) values (%L::uuid, %L::uuid, %L::uuid, %L::uuid, %L, %L)',
+      v_call_history,
+      v_conversation,
+      v_caller,
+      v_callee,
+      'audio',
+      'ringing'
+    );
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, format(
+      'insert into public.native_call_invitations (id, call_history_id, conversation_id, caller_id, callee_id, call_type, idempotency_key, expires_at) values (%L::uuid, %L::uuid, %L::uuid, %L::uuid, %L::uuid, %L, %L::uuid, now() + interval ''1 hour'')',
+      v_invitation,
+      v_call_history,
+      v_conversation,
+      v_caller,
+      v_callee,
+      'audio',
+      gen_random_uuid()
+    );
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, format(
+      'insert into public.native_push_devices (id, user_id, installation_id, expo_push_token, platform) values (%L::uuid, %L::uuid, %L::uuid, %L, %L)',
+      v_device,
+      v_callee,
+      v_installation,
+      'ExponentPushToken[concurrency_' || replace(v_device::text, '-', '') || ']',
+      'ios'
+    );
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, format(
+      'insert into public.native_call_push_deliveries (id, invitation_id, device_id, status) values (%L::uuid, %L::uuid, %L::uuid, %L)',
+      v_delivery,
+      v_invitation,
+      v_device,
+      'queued'
+    );
+
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, 'drop trigger if exists native_call_push_concurrency_delay_trigger on public.native_call_push_deliveries';
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, $ddl$
+      create or replace function public.native_call_push_concurrency_test_delay()
+      returns trigger
+      language plpgsql
+      set search_path = ''
+      as $body$
+      begin
+        if new.status in ('sending', 'authorized') then
+          perform pg_catalog.pg_sleep(1);
+        end if;
+        return new;
+      end;
+      $body$
+    $ddl$;
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, $ddl$
+      create trigger native_call_push_concurrency_delay_trigger
+      before update of status on public.native_call_push_deliveries
+      for each row
+      execute function public.native_call_push_concurrency_test_delay()
+    $ddl$;
+
+  v_sent := null;
+  execute format('select %I.dblink_send_query($1, $2)', v_dblink_schema)
+    into v_sent
+    using v_connection, format(
+      'select * from public.native_claim_call_push_deliveries(%L::uuid)',
+      v_invitation
+    );
+  if v_sent <> 1 then
+    raise exception 'could not start concurrent claim worker';
+  end if;
+
+  for v_attempt in 1..200 loop
+    select exists (
+      select 1
+      from pg_catalog.pg_stat_activity
+      where application_name = v_application_name
+        and state = 'active'
+        and wait_event = 'PgSleep'
+    )
+    into v_waiting;
+    exit when v_waiting;
+    perform pg_catalog.pg_sleep(0.01);
+  end loop;
+  if not v_waiting then raise exception 'claim worker did not reach the concurrency barrier'; end if;
+
+  select count(*)::integer
+  into v_claim_worker_b
+  from public.native_claim_call_push_deliveries(v_invitation);
+
+  execute format(
+    'select count(*)::integer, max(attempt_generation), (array_agg(delivery_id))[1] from %I.dblink_get_result($1) as result(delivery_id uuid, device_id uuid, expo_push_token text, attempt_generation integer)',
+    v_dblink_schema
+  )
+  into v_claim_worker_a, v_generation, v_delivery
+  using v_connection;
+  execute format(
+    'select count(*)::integer from %I.dblink_get_result($1) as result(delivery_id uuid, device_id uuid, expo_push_token text, attempt_generation integer)',
+    v_dblink_schema
+  )
+  into v_drained
+  using v_connection;
+
+  if v_claim_worker_a <> 1 or v_generation <> 1 then
+    raise exception 'first concurrent claim did not claim exactly one generation';
+  end if;
+
+  v_sent := null;
+  execute format('select %I.dblink_send_query($1, $2)', v_dblink_schema)
+    into v_sent
+    using v_connection, format(
+      'select delivery_id, attempt_generation, authorized, reason from public.native_authorize_call_push_submission(array[%L::uuid], array[%s::integer])',
+      v_delivery,
+      v_generation
+    );
+  if v_sent <> 1 then
+    raise exception 'could not start concurrent authorization worker';
+  end if;
+
+  v_waiting := false;
+  for v_attempt in 1..200 loop
+    select exists (
+      select 1
+      from pg_catalog.pg_stat_activity
+      where application_name = v_application_name
+        and state = 'active'
+        and wait_event = 'PgSleep'
+    )
+    into v_waiting;
+    exit when v_waiting;
+    perform pg_catalog.pg_sleep(0.01);
+  end loop;
+  if not v_waiting then raise exception 'authorization worker did not reach the concurrency barrier'; end if;
+
+  select count(*)::integer
+  into v_authorization_worker_b
+  from public.native_authorize_call_push_submission(
+    array[v_delivery],
+    array[v_generation]
+  );
+
+  execute format(
+    'select count(*)::integer, coalesce(bool_and(authorized), false) from %I.dblink_get_result($1) as result(delivery_id uuid, attempt_generation integer, authorized boolean, reason text)',
+    v_dblink_schema
+  )
+  into v_authorization_worker_a, v_authorization_worker_a_allowed
+  using v_connection;
+  execute format(
+    'select count(*)::integer from %I.dblink_get_result($1) as result(delivery_id uuid, attempt_generation integer, authorized boolean, reason text)',
+    v_dblink_schema
+  )
+  into v_drained
+  using v_connection;
+
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, 'drop trigger if exists native_call_push_concurrency_delay_trigger on public.native_call_push_deliveries';
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, 'drop function if exists public.native_call_push_concurrency_test_delay()';
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, format('delete from public.native_call_invitations where id = %L::uuid', v_invitation);
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, format('delete from public.native_push_devices where id = %L::uuid', v_device);
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, format('delete from public.call_history where id = %L::uuid', v_call_history);
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, format('delete from public.conversations where id = %L::uuid', v_conversation);
+  execute format('select %I.dblink_exec($1, $2)', v_dblink_schema)
+    into v_status
+    using v_connection, format('delete from auth.users where id in (%L::uuid, %L::uuid)', v_caller, v_callee);
+  execute format('select %I.dblink_disconnect($1)', v_dblink_schema)
+    into v_status
+    using v_connection;
+
+  insert into pg_temp.native_call_push_concurrency_results
+  values (
+    v_claim_worker_a,
+    v_claim_worker_b,
+    v_authorization_worker_a,
+    v_authorization_worker_a_allowed,
+    v_authorization_worker_b
+  );
+end
+$test$;
+
+select is(
+  (select claim_worker_a from pg_temp.native_call_push_concurrency_results),
+  1,
+  'one of two concurrent claims acquires the delivery'
+);
+select is(
+  (select claim_worker_b from pg_temp.native_call_push_concurrency_results),
+  0,
+  'the competing concurrent claim skips the locked delivery'
+);
+select ok(
+  (select authorization_worker_a = 1 and authorization_worker_a_allowed
+   from pg_temp.native_call_push_concurrency_results),
+  'the first concurrent authorization authorizes the current generation'
+);
+select is(
+  (select authorization_worker_b from pg_temp.native_call_push_concurrency_results),
+  0,
+  'the competing authorization cannot authorize the same generation'
+);
+
+select * from finish();
+rollback;

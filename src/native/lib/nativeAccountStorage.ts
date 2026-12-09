@@ -57,6 +57,5 @@ export async function clearNativeAccountStorage(userId: string) {
     nativeCommentLikesCacheKey(userId),
     nativeConversationActionsCacheKey(userId),
     `metoyou:last-seen:${userId}`,
-    `metoyou-native-theme:${userId}`,
   ]);
 }
